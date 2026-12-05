@@ -1,5 +1,7 @@
 from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, HTTPException, Query, Body, UploadFile, File
+import asyncio
+from fastapi import APIRouter, Depends, HTTPException, Query, Body, UploadFile, File
+from app.services.security import verify_admin_access, safe_upload_path
 
 from app.db.database import (
     create_subject,
@@ -22,7 +24,11 @@ from app.db.models import (
 )
 from app.services.tutor_service import tutor_service
 
-router = APIRouter(prefix="/api/v1/subjects", tags=["Academic Subjects & Syllabus"])
+router = APIRouter(
+    prefix="/api/v1/subjects",
+    tags=["Academic Subjects & Syllabus"],
+    dependencies=[Depends(verify_admin_access)],
+)
 
 
 @router.post("", response_model=Dict[str, Any])
@@ -111,7 +117,7 @@ async def upload_subject_material(
     student_id: int = Query(default=PROTOTYPE_STUDENT_ID)
 ):
     """Uploads and indexes study material directly for this subject."""
-    import uuid
+    from pathlib import Path
     from app.config import settings
     from app.services.study_document_service import study_doc_service
 
@@ -119,27 +125,38 @@ async def upload_subject_material(
     content_bytes = await file.read()
     file_size = len(content_bytes)
 
-    is_valid, err_msg = study_doc_service.validate_file(filename, file_size)
+    saved_path = safe_upload_path(settings.UPLOAD_DIR, filename, fallback="notes.pdf")
+    clean_filename = Path(filename).name
+    is_valid, err_msg = study_doc_service.validate_file(clean_filename, file_size)
     if not is_valid:
         raise HTTPException(status_code=400, detail=err_msg)
 
-    safe_name = f"{uuid.uuid4().hex[:6]}_{filename}"
-    saved_path = settings.UPLOAD_DIR / safe_name
     with open(saved_path, "wb") as f:
         f.write(content_bytes)
 
     try:
-        res = study_doc_service.index_and_load_study_material(
+        res = await asyncio.to_thread(
+            study_doc_service.index_and_load_study_material,
             file_path=saved_path,
-            original_filename=filename,
+            original_filename=clean_filename,
             student_id=student_id,
             target_subject_id=subject_id
         )
         return res
     except ValueError as val_err:
+        if saved_path.exists():
+            try:
+                saved_path.unlink()
+            except Exception:
+                pass
         raise HTTPException(status_code=400, detail=str(val_err))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to process document: {str(e)}")
+    except Exception:
+        if saved_path.exists():
+            try:
+                saved_path.unlink()
+            except Exception:
+                pass
+        raise HTTPException(status_code=500, detail="Failed to process document")
 
 
 @router.get("/{subject_id}/documents")

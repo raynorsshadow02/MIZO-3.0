@@ -19,57 +19,64 @@ Strict Isolation Boundaries:
   unless explicitly requested by the user.
 """
 
-import re
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional
 
 from app.db.database import (
     get_student,
-    update_student,
-    PROTOTYPE_STUDENT_ID,
     get_session_by_id,
-    update_session_context
+    get_active_session,
+    get_session_context,
+    reset_session_context,
 )
 from app.services.context_service import update_conversation_topic_state
 from app.services.personalization_service import personalization_service
 from app.services.memory_service import memory_manager
-from app.services.llm_service import llm_service, LLMResult, LLMServiceError
+from app.services.llm_service import llm_service, LLMServiceError
 
 
 class NormalChatService:
     """
     Dedicated Normal Communication & English Coaching Agent.
     """
+    _working_turns: Dict[str, List[str]] = {}
 
     @classmethod
     def get_isolated_topic_state(cls, session_id: str, student_id: int, user_text: str) -> Dict[str, Any]:
         """
         Updates and retrieves normal conversation topic state without contaminating from tutor or speech sessions.
         """
+        prev_ctx = get_session_context(session_id) if session_id else {}
         return update_conversation_topic_state(
             session_id=session_id,
             student_id=student_id,
-            user_text=user_text
+            user_text=user_text,
+            last_mizo_question=prev_ctx.get("last_mizo_question", "")
         )
 
     @classmethod
     def clear_working_context(cls, student_id: int, session_id: Optional[str] = None):
         """Clears working context for the learner."""
-        from app.db.database import get_active_session
         sess = get_session_by_id(session_id) if session_id else get_active_session(student_id)
-        if sess:
-            update_session_context(sess["id"], {"current_topic": None, "subtopic": None, "recent_user_turns": []})
+        if sess and sess.get("session_id"):
+            sid = sess["session_id"]
+            cls._working_turns.pop(sid, None)
+            reset_session_context(sid)
+        elif session_id:
+            cls._working_turns.pop(session_id, None)
+            reset_session_context(session_id)
 
     @classmethod
     def get_working_context(cls, student_id: int, session_id: Optional[str] = None) -> Dict[str, Any]:
         """Returns the current working context for normal chat."""
-        from app.db.database import get_active_session, get_session_context
         sess = get_session_by_id(session_id) if session_id else get_active_session(student_id)
-        if not sess:
+        if not sess or not sess.get("session_id"):
             return {"recent_user_turns": [], "current_topic": None}
-        ctx = get_session_context(sess["id"])
+        sid = sess["session_id"]
+        ctx = get_session_context(sid)
         return {
-            "recent_user_turns": ctx.get("recent_user_turns", []),
-            "current_topic": ctx.get("current_topic")
+            "recent_user_turns": list(cls._working_turns.get(sid, [])),
+            "current_topic": ctx.get("current_topic") or None,
+            "current_subtopic": ctx.get("current_subtopic") or None,
         }
 
     @classmethod
@@ -85,6 +92,12 @@ class NormalChatService:
         """
         student = get_student(student_id) or {}
         st_name = student.get("name") or "there"
+
+        if session_id and user_text and user_text.strip():
+            turns = cls._working_turns.setdefault(session_id, [])
+            turns.append(user_text.strip())
+            if len(turns) > 10:
+                cls._working_turns[session_id] = turns[-10:]
 
         # 1. Update isolated topic state
         conv_context = cls.get_isolated_topic_state(session_id, student_id, user_text)
@@ -110,9 +123,12 @@ class NormalChatService:
         system_prompt = context.get("system_prompt", "")
         # Add explicit guard ensuring general communication persona
         chat_guard = (
-            f"\nYou are Mizo, a friendly English communication and conversational coach for {st_name}. "
-            "Engage naturally on the user's chosen topic. Do not teach syllabus or lecture unless requested. "
-            "Keep your tone warm, concise, and conversational."
+            f"\nYou are Mizo, a friendly, intelligent human-like English communication coach for {st_name}. "
+            "Speak naturally and conversationally using everyday words and natural contractions ('I'm', 'you're', 'that's', 'don't', 'we'll'). "
+            "Respond directly and genuinely to what the student actually said before adding a thought or asking a natural follow-up. "
+            "Keep responses concise (1 to 3 short sentences max) suitable for speech. "
+            "Do not sound scripted, textbook-like, or like an interviewer. Never force lessons or repetitive questions. "
+            "If offering a correction, acknowledge their thought first, gently model the natural phrasing without a grammar lecture, and keep the conversation flowing."
         )
         system_prompt += chat_guard
 

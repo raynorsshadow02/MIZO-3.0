@@ -3,6 +3,24 @@
    WITH TWO-WAY CONTINUOUS VOICE CONVERSATION (VAD)
    =================================================== */
 
+// Automatically attach configured Admin/Device auth headers on same-origin /api/ requests
+(function installApiAuthFetch() {
+  if (typeof window === "undefined" || !window.fetch) return;
+  const origFetch = window.fetch.bind(window);
+  window.fetch = function(input, init = {}) {
+    const url = typeof input === "string" ? input : (input && input.url) || "";
+    if (url.startsWith("/api/") || url.startsWith(window.location.origin + "/api/")) {
+      const adminKey = localStorage.getItem("mizo_admin_key");
+      const devKey = localStorage.getItem("mizo_device_key");
+      const headers = new Headers(init.headers || {});
+      if (adminKey && !headers.has("X-Admin-Key")) headers.set("X-Admin-Key", adminKey);
+      if (devKey && !headers.has("X-Device-Key")) headers.set("X-Device-Key", devKey);
+      init = { ...init, headers };
+    }
+    return origFetch(input, init);
+  };
+})();
+
 let activeProvider = "groq";
 let activeSessionId = null;
 let currentStudentId = 1;
@@ -88,7 +106,7 @@ let esp32HardwareStatusMessage = "Checking ESP32-S3 hardware connection...";
 
 // Separate, clearly defined timers
 let turnEndingSilenceSeconds = 3.0; // Normal conversation turn pause threshold (3s)
-let inactivityTimeoutSeconds = 20.0; // 20-second inactivity = SNOOZE / STANDBY, monitoring for wake word
+let inactivityTimeoutSeconds = 12.0; // 12-second inactivity = SNOOZE / STANDBY, monitoring for wake word
 let inactivityTimerId = null;
 let currentAbortController = null;
 
@@ -752,16 +770,15 @@ async function loadProviderStatus() {
 
 async function loadActiveSession() {
   try {
-    const saved = sessionStorage.getItem("mizo_active_session_id");
     const res = await fetch(`/api/v1/students/${currentStudentId}/sessions/active`);
     if (!res.ok) return;
     const session = await res.json();
 
-    if (saved) {
-      activeSessionId = saved;
-    } else {
-      activeSessionId = session.session_id;
+    activeSessionId = session.session_id;
+    if (activeSessionId) {
       sessionStorage.setItem("mizo_active_session_id", activeSessionId);
+    } else {
+      sessionStorage.removeItem("mizo_active_session_id");
     }
     const statSes = document.getElementById("stat-active-session-id");
     if (statSes) statSes.textContent = (activeSessionId || "").substring(0, 10) + "...";
@@ -897,10 +914,10 @@ async function loadStudents() {
             <p style="font-size:0.85rem; color:var(--text-muted); margin-bottom:12px;"><strong>Topics:</strong> ${escapeHtml(st.learning_topics || st.interests || 'General Topics')}</p>
             
             <div style="margin-bottom:8px; font-size:0.8rem; color:#34d399;">
-              <strong>Strengths:</strong> ${(st.strengths || []).join(", ") || "Active participant"}
+              <strong>Strengths:</strong> ${(st.strengths || []).map(x => escapeHtml(String(x))).join(", ") || "Active participant"}
             </div>
             <div style="margin-bottom:14px; font-size:0.8rem; color:#f43f5e;">
-              <strong>Weaknesses:</strong> ${(st.weaknesses || []).join(", ") || "None recorded"}
+              <strong>Weaknesses:</strong> ${(st.weaknesses || []).map(x => escapeHtml(String(x))).join(", ") || "None recorded"}
             </div>
 
             <div style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.07); border-radius: 8px; padding: 12px; margin-bottom: 16px;">
@@ -984,8 +1001,8 @@ async function loadAssessments() {
             </div>
             
             <div style="display:flex; gap:16px; font-size:0.8rem; flex-wrap:wrap; margin-top:8px;">
-              <span style="color:#34d399;"><strong>Strengths:</strong> ${(a.strengths || []).join(", ") || "Active participation"}</span>
-              <span style="color:#f43f5e;"><strong>Challenges:</strong> ${(a.weaknesses || []).join(", ") || "None"}</span>
+              <span style="color:#34d399;"><strong>Strengths:</strong> ${(a.strengths || []).map(x => escapeHtml(String(x))).join(", ") || "Active participation"}</span>
+              <span style="color:#f43f5e;"><strong>Challenges:</strong> ${(a.weaknesses || []).map(x => escapeHtml(String(x))).join(", ") || "None"}</span>
             </div>
           </div>
         `).join("")}
@@ -1172,6 +1189,9 @@ function initConversationPolling(intervalMs = 2500) {
     // Stop unnecessary polling when window/tab is inactive or hidden
     if (document.hidden) return;
 
+    // Do not poll while backend is actively processing an interaction turn
+    if (isProcessingBackend) return;
+
     // Prevent overlapping asynchronous requests
     if (_isPollingConversations) return;
 
@@ -1202,7 +1222,7 @@ function initConversationPolling(intervalMs = 2500) {
 function renderChatMessage(msg) {
   const isUser = msg.role === "user";
   const audioBtn = msg.audio_path
-    ? `<button class="btn btn-secondary btn-sm" onclick="playAudio('${msg.audio_path}')" style="margin-top:6px; padding:4px 10px; font-size:0.75rem;">▶ Listen Speech</button>`
+    ? `<button class="btn btn-secondary btn-sm" onclick="playAudio(${escapeHtml(JSON.stringify(String(msg.audio_path)))})" style="margin-top:6px; padding:4px 10px; font-size:0.75rem;">▶ Listen Speech</button>`
     : "";
   const corrections = (msg.grammar_errors && msg.grammar_errors.length > 0)
     ? `<div style="margin-top:6px; font-size:0.8rem; color:#fbbf24; background:rgba(0,0,0,0.2); padding:6px 10px; border-radius:6px;">
@@ -1232,7 +1252,7 @@ function renderChatMessage(msg) {
 function renderHistoryItem(msg) {
   const isUser = msg.role === "user";
   const audioBtn = msg.audio_path
-    ? `<button class="btn btn-secondary btn-sm" onclick="playAudio('${msg.audio_path}')" style="margin-top:8px;">▶ Listen Audio</button>`
+    ? `<button class="btn btn-secondary btn-sm" onclick="playAudio(${escapeHtml(JSON.stringify(String(msg.audio_path)))})" style="margin-top:8px;">▶ Listen Audio</button>`
     : "";
   const corrections = (msg.grammar_errors && msg.grammar_errors.length > 0)
     ? `<div style="margin-top:8px; font-size:0.8rem; color:#fbbf24;">
@@ -1935,11 +1955,20 @@ function initAudioContextVAD(stream) {
       audioContext.resume();
     }
 
+    if (window._vadSourceNode) {
+      try { window._vadSourceNode.disconnect(); } catch (e) {}
+      window._vadSourceNode = null;
+    }
+    if (analyserNode) {
+      try { analyserNode.disconnect(); } catch (e) {}
+    }
+
     analyserNode = audioContext.createAnalyser();
     analyserNode.fftSize = 512;
     analyserNode.smoothingTimeConstant = 0.25;
 
     const source = audioContext.createMediaStreamSource(stream);
+    window._vadSourceNode = source;
     source.connect(analyserNode);
 
     const bufferLength = analyserNode.frequencyBinCount;
@@ -2320,12 +2349,15 @@ async function toggleManualVoiceActivation() {
   const isCurrentlyActive = btn && btn.classList.contains("active");
 
   try {
+    const devHeaders = { "Content-Type": "application/json" };
+    const storedDevKey = localStorage.getItem("mizo_device_key");
+    if (storedDevKey) devHeaders["X-Device-Key"] = storedDevKey;
+    const storedAdminKey = localStorage.getItem("mizo_admin_key");
+    if (storedAdminKey) devHeaders["X-Admin-Key"] = storedAdminKey;
+
     const res = await fetch("/api/v1/esp32/manual_activate", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Device-Key": "mizo_esp32_secret_key_123"
-      },
+      headers: devHeaders,
       body: JSON.stringify({
         action: isCurrentlyActive ? "deactivate" : "activate",
         timeout_seconds: 30.0
@@ -3007,18 +3039,37 @@ async function handleInteractionResponse(data) {
     renderLatestAssessmentPanel(data.assessment);
   }
 
-  // 4. Reload conversation history, mistakes, and student profile
+  // 4. Reload conversation history, mistakes, and student profile (Optimized selective refresh)
   loadConversations();
-  loadStudentMistakes();
-  loadStudents();
-  loadAssessments();
+
+  const activeTab = document.querySelector(".tab-pane.active");
+  const isStudentsTab = activeTab && (activeTab.id === "tab-students" || activeTab.id === "students-tab");
+
+  if (isStudentsTab) {
+    // If student tab is open, ensure all panels are up to date
+    loadStudentMistakes();
+    loadStudents();
+    loadAssessments();
+  } else {
+    // Only fetch non-visible tabs if the turn produced new relevant data
+    if (data.grammar_errors?.length || data.session_metrics?.grammar_score || data.mistakes?.length) {
+      loadStudentMistakes();
+    }
+    if (data.onboarding_step || data.student_name || data.is_new_student) {
+      loadStudents();
+    }
+    if (data.assessment) {
+      loadAssessments();
+    }
+  }
 
   // 5. Automatic section switching from Agent Router
   if (data.active_section) {
     switchWorkspace(data.active_section);
   }
-  if (data.active_section === "study" && data.response) {
-    appendStudyMessage("mizo", data.response);
+  const studyReply = data.reply_text || data.response;
+  if (data.active_section === "study" && studyReply) {
+    appendStudyMessage("mizo", studyReply);
   }
 }
 
@@ -3062,8 +3113,8 @@ function renderLatestAssessmentPanel(a) {
     </div>
 
     <div style="display:flex; gap:16px; flex-wrap:wrap; font-size:0.85rem; padding-top:6px; border-top:1px solid rgba(255,255,255,0.06);">
-      <span style="color:#34d399;"><strong>Identified Strengths:</strong> ${(a.strengths || []).join(", ") || "Active participation"}</span>
-      <span style="color:#f43f5e;"><strong>Focus Challenges:</strong> ${(a.weaknesses || []).join(", ") || "None"}</span>
+      <span style="color:#34d399;"><strong>Identified Strengths:</strong> ${(a.strengths || []).map(x => escapeHtml(String(x))).join(", ") || "Active participation"}</span>
+      <span style="color:#f43f5e;"><strong>Focus Challenges:</strong> ${(a.weaknesses || []).map(x => escapeHtml(String(x))).join(", ") || "None"}</span>
     </div>
   `;
 }
@@ -3164,6 +3215,8 @@ function setupEventListeners() {
           method: "POST"
         });
         if (res.ok) {
+          sessionStorage.removeItem("mizo_active_session_id");
+          _lastConversationSig = "";
           showToast("Current session reset! Session metrics cleared, historical progress preserved.");
           await loadActiveSession();
           await loadConversations();
@@ -3189,6 +3242,8 @@ function setupEventListeners() {
           method: "POST"
         });
         if (res.ok) {
+          sessionStorage.removeItem("mizo_active_session_id");
+          _lastConversationSig = "";
           showToast("Onboarding restarted from Step 1!");
           isStudentOnboardingComplete = false;
           updateMizoFace("onboarding", "Onboarding", "Conducting interview step 1...");
@@ -3273,15 +3328,7 @@ function setupEventListeners() {
     });
   }
 
-  // 6. Test Providers
-  const btnTestProviders = document.getElementById("btn-test-providers");
-  if (btnTestProviders) {
-    btnTestProviders.addEventListener("click", async () => {
-      showToast("Testing AI provider connectivity...");
-      await loadProviderStatus();
-      showToast("Provider connectivity checked");
-    });
-  }
+  // 6. Test Providers handled cleanly in setupSettingsEventHandlers() to avoid duplicate calls
 
   // 7. Add Device
   const btnAddDevice = document.getElementById("btn-add-device");
@@ -3343,6 +3390,8 @@ function setupDeleteLearnerModal() {
           method: "DELETE"
         });
         if (res.ok) {
+          sessionStorage.removeItem("mizo_active_session_id");
+          _lastConversationSig = "";
           closeModal();
           showToast("Learner profile & history deleted! Starting fresh onboarding.");
           await loadAllData();
@@ -3511,7 +3560,7 @@ async function uploadDocument(file) {
       statusEl.innerHTML = `<span style="color:#f43f5e;">✗ ${escapeHtml(data.detail || 'Upload failed')}</span>`;
     }
   } catch (err) {
-    statusEl.innerHTML = `<span style="color:#f43f5e;">✗ Upload error: ${err.message}</span>`;
+    statusEl.innerHTML = `<span style="color:#f43f5e;">✗ Upload error: ${escapeHtml(err.message || "Request failed")}</span>`;
   }
 }
 
@@ -3986,19 +4035,31 @@ async function sendStudyMessageDirect(msg) {
         message: msg,
         student_id: currentStudentId,
         session_id: activeStudySessionId,
-        subject_id: activeSubjectId,
-        topic: currentStudyTopic,
-        mode: "tutor",
-        is_typed_text: true
+        subject_id: activeSubjectId
       })
     });
     const data = await res.json();
-    if (data.response) {
-      appendStudyMessage("mizo", data.response);
+    if (!res.ok) {
+      const errMsg = data.detail || "Study tutor request failed";
+      appendStudyMessage("mizo", `Error: ${errMsg}`);
+      showToast(errMsg, true);
+      return;
+    }
+    if (data.session_id) {
+      activeStudySessionId = data.session_id;
+      localStorage.setItem("mizo_study_session_id", activeStudySessionId);
+    }
+    const reply = data.reply_text || data.response;
+    if (reply) {
+      appendStudyMessage("mizo", reply);
+    }
+    if (data.current_topic) {
+      currentStudyTopic = data.current_topic;
     }
     await loadStudyProgress();
   } catch (err) {
     console.error("Study chat error:", err);
+    showToast("Network error communicating with Study Tutor", true);
   }
 }
 
@@ -4101,7 +4162,11 @@ function setupStudySectionEventListeners() {
         });
         const result = await res.json();
         if (res.ok) {
-          const count = result.topics_extracted || 0;
+          const count = result.topics_count ?? result.topics_extracted ?? 0;
+          if (result.subject_id) {
+            activeSubjectId = result.subject_id;
+            await loadStudySubjects();
+          }
           if (statusEl) {
             statusEl.innerHTML = `<span style="color:#34d399;">✓ Indexed ${count} topics from ${escapeHtml(file.name)}!</span>`;
           }
@@ -4186,14 +4251,14 @@ function setupSpeechSectionEventListeners() {
       }
 
       try {
-        const res = await fetch("/api/v1/speech/setup", {
+        const res = await fetch(`/api/v1/speech/setup?student_id=${currentStudentId}&session_id=speech_default`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             student_id: currentStudentId,
             topic: speechTopic,
             required_points: speechRequiredPoints,
-            allowed_duration_seconds: speechAllowedSeconds
+            time_limit_seconds: speechAllowedSeconds
           })
         });
         if (res.ok) {
@@ -4203,6 +4268,9 @@ function setupSpeechSectionEventListeners() {
           if (timerDisplay) timerDisplay.textContent = `00:00 / ${formatDurationDisplay(speechAllowedSeconds)}`;
           updateSpeechPointsPreview();
           showToast("Rehearsal stage configured! Ready to start.");
+        } else {
+          const errData = await res.json().catch(() => ({}));
+          showToast(errData.detail || "Failed to save speech setup", true);
         }
       } catch (e) {
         showToast("Failed to save speech setup", true);
@@ -4218,7 +4286,36 @@ function setupSpeechSectionEventListeners() {
   const hintEl = document.getElementById("speech-status-hint");
 
   if (startBtn && finishBtn) {
-    startBtn.addEventListener("click", () => {
+    startBtn.addEventListener("click", async () => {
+      // Ensure backend transitions READY -> RECORDING
+      try {
+        let startRes = await fetch(`/api/v1/speech/start?student_id=${currentStudentId}&session_id=speech_default`, {
+          method: "POST"
+        });
+        if (!startRes.ok && speechTopic) {
+          await fetch(`/api/v1/speech/setup?student_id=${currentStudentId}&session_id=speech_default`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              topic: speechTopic,
+              required_points: speechRequiredPoints,
+              time_limit_seconds: speechAllowedSeconds
+            })
+          });
+          startRes = await fetch(`/api/v1/speech/start?student_id=${currentStudentId}&session_id=speech_default`, {
+            method: "POST"
+          });
+        }
+        if (!startRes.ok) {
+          const errData = await startRes.json().catch(() => ({}));
+          showToast(errData.detail || "Please save speech topic setup first.", true);
+          return;
+        }
+      } catch (err) {
+        showToast("Network error starting speech rehearsal", true);
+        return;
+      }
+
       if (speechTimerInterval) clearInterval(speechTimerInterval);
       speechElapsedSeconds = 0;
 
@@ -4226,7 +4323,9 @@ function setupSpeechSectionEventListeners() {
         hudBadge.textContent = "RECORDING";
         hudBadge.style.background = "#f43f5e";
       }
-      if (hintEl) hintEl.textContent = "Rehearsal in progress... Speak clearly into your microphone.";
+      const badge = document.getElementById("speech-session-state-badge");
+      if (badge) badge.textContent = "State: RECORDING";
+      if (hintEl) hintEl.textContent = "Rehearsal in progress... Speak clearly or enter your transcript below.";
 
       startBtn.disabled = true;
       finishBtn.disabled = false;
@@ -4250,18 +4349,25 @@ function setupSpeechSectionEventListeners() {
       startBtn.disabled = false;
       finishBtn.disabled = true;
 
+      const transcriptEl = document.getElementById("speech-transcript-input");
+      const transcript = transcriptEl ? transcriptEl.value.trim() : "";
+      if (!transcript || transcript.split(/\s+/).length < 4) {
+        if (hudBadge) {
+          hudBadge.textContent = "READY";
+          hudBadge.style.background = "";
+        }
+        if (hintEl) hintEl.textContent = "Enter or dictate at least 4 words of your speech to analyze.";
+        showToast("Please provide your speech transcript (at least 4 words) to analyze.", true);
+        return;
+      }
+
       if (hudBadge) {
         hudBadge.textContent = "ANALYZING";
         hudBadge.style.background = "#818cf8";
       }
       if (hintEl) hintEl.textContent = "Analyzing presentation delivery, rubric coverage, and pacing...";
 
-      const transcriptEl = document.getElementById("speech-transcript-input");
-      const transcript = transcriptEl && transcriptEl.value.trim()
-        ? transcriptEl.value.trim()
-        : `Today I will speak about ${speechTopic || "my topic"}. ${speechRequiredPoints.join(". ")}. In conclusion, this covers our main points.`;
-
-      await analyzeSpeechRehearsal(transcript);
+      await analyzeSpeechRehearsal(transcript, speechElapsedSeconds);
     });
   }
 
@@ -4275,7 +4381,7 @@ function setupSpeechSectionEventListeners() {
         showToast("Please enter a speech transcript to analyze", true);
         return;
       }
-      await analyzeSpeechRehearsal(transcript);
+      await analyzeSpeechRehearsal(transcript, speechElapsedSeconds || null);
     });
   }
 
@@ -4306,10 +4412,11 @@ function setupSpeechSectionEventListeners() {
   }
 }
 
-async function analyzeSpeechRehearsal(transcript) {
+async function analyzeSpeechRehearsal(transcript, durationSeconds = null) {
   const container = document.getElementById("speech-feedback-container");
   const hudBadge = document.getElementById("speech-hud-state");
   const hintEl = document.getElementById("speech-status-hint");
+  const stateBadge = document.getElementById("speech-session-state-badge");
 
   try {
     const res = await fetch("/api/v1/speech/analyze-transcript", {
@@ -4317,42 +4424,57 @@ async function analyzeSpeechRehearsal(transcript) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         student_id: currentStudentId,
+        session_id: "speech_default",
         transcript: transcript,
         topic: speechTopic || "Presentation",
-        required_points: speechRequiredPoints
+        required_points: speechRequiredPoints,
+        time_limit_seconds: speechAllowedSeconds,
+        duration_seconds: durationSeconds
       })
     });
 
-    if (!res.ok) throw new Error("Analysis failed");
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "Analysis failed");
+    const analysis = data.analysis || {};
     const fb = data.feedback || {};
 
     if (hudBadge) {
-      hudBadge.textContent = "COMPLETED";
+      hudBadge.textContent = data.state || "FEEDBACK";
       hudBadge.style.background = "#10b981";
+    }
+    if (stateBadge) {
+      stateBadge.textContent = `State: ${data.state || "FEEDBACK"}`;
     }
     if (hintEl) hintEl.textContent = "Rehearsal feedback generated below!";
 
     if (container) {
       container.style.display = "block";
-      const overall = fb.overall_score || fb.score || 85;
-      const missed = fb.missed_points || [];
+      const overall = fb.overall_score ?? "N/A";
+      const structureScore = fb.structure_score ?? "N/A";
+      const grammarScore = fb.grammar_score ?? "N/A";
+      const missed = analysis.missing_points || fb.missed_points || [];
+      const covered = analysis.covered_points || fb.covered_points || [];
+      const improvements = analysis.improvement_points || analysis.improvements || [];
+      const summaryText = fb.coach_summary || data.reply_text || "Review complete.";
 
       container.innerHTML = `
         <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid rgba(255,255,255,0.08); padding-bottom:12px; margin-bottom:14px;">
           <h4 style="margin:0;">🎤 Rehearsal Rubric Score</h4>
-          <span class="tag tag-accent" style="font-size:1.1rem; padding:4px 12px;">${overall} / 100</span>
+          <span class="tag tag-accent" style="font-size:1.1rem; padding:4px 12px;">${overall}${typeof overall === "number" ? " / 100" : ""}</span>
         </div>
         <div class="grid-2-col" style="gap:14px; margin-bottom:14px;">
           <div>
             <div style="font-size:0.8rem; color:var(--text-muted); margin-bottom:4px;">Structure & Delivery</div>
-            <strong style="color:#34d399;">${fb.structure_score || 80}/100</strong>
+            <strong style="color:#34d399;">${structureScore}${typeof structureScore === "number" ? "/100" : ""}</strong>
           </div>
           <div>
             <div style="font-size:0.8rem; color:var(--text-muted); margin-bottom:4px;">Grammar & Vocabulary</div>
-            <strong style="color:#818cf8;">${fb.grammar_score || 85}/100</strong>
+            <strong style="color:#818cf8;">${grammarScore}${typeof grammarScore === "number" ? "/100" : ""}</strong>
           </div>
         </div>
+        ${covered.length > 0 ? `
+          <div style="color:#34d399; font-size:0.82rem; margin-bottom:8px;">✓ Covered Points: ${covered.map(c => escapeHtml(c)).join(", ")}</div>
+        ` : ""}
         ${missed.length > 0 ? `
           <div style="margin-bottom:12px;">
             <div style="color:#f43f5e; font-size:0.82rem; font-weight:600; margin-bottom:4px;">⚠️ Missing Points to Rehearse:</div>
@@ -4360,17 +4482,20 @@ async function analyzeSpeechRehearsal(transcript) {
               ${missed.map(m => `<span class="tag tag-danger" style="font-size:0.75rem;">${escapeHtml(m)}</span>`).join("")}
             </div>
           </div>
-        ` : `
-          <div style="color:#34d399; font-size:0.82rem; margin-bottom:12px;">✓ All key presentation checkpoints covered!</div>
-        `}
-        <div style="font-size:0.85rem; line-height:1.5; color:var(--text-light); background:rgba(255,255,255,0.02); padding:10px; border-radius:6px;">
-          <strong>Coach Summary:</strong> ${escapeHtml(fb.coach_summary || fb.summary || "Good delivery and pacing. Keep practicing to refine transitions.")}
+        ` : (covered.length > 0 ? `<div style="color:#34d399; font-size:0.82rem; margin-bottom:12px;">✓ All key presentation checkpoints covered!</div>` : "")}
+        ${improvements.length > 0 ? `
+          <div style="font-size:0.82rem; margin-bottom:10px; color:#fbbf24;">
+            <strong>Actionable Next Steps:</strong> ${improvements.map(i => escapeHtml(i)).join(" • ")}
+          </div>
+        ` : ""}
+        <div style="font-size:0.85rem; line-height:1.5; color:var(--text-light); background:rgba(255,255,255,0.02); padding:10px; border-radius:6px; white-space:pre-line;">
+          <strong>Coach Summary:</strong> ${escapeHtml(summaryText)}
         </div>
       `;
     }
   } catch (err) {
     console.error("Speech analysis error:", err);
-    showToast("Error generating speech feedback", true);
+    showToast(err.message || "Error generating speech feedback", true);
   }
 }
 
@@ -4380,31 +4505,19 @@ async function analyzeSpeechRehearsal(transcript) {
 function initESP32HardwareMonitoring() {
   checkESP32HardwareStatus();
   setInterval(checkESP32HardwareStatus, 3500);
-
-  const btnSpeakerTest = document.getElementById("btn-hw-speaker-test");
-  if (btnSpeakerTest) {
-    btnSpeakerTest.addEventListener("click", async () => {
-      showToast("🔊 Requesting 440Hz test tone for ESP32 MAX98357A speaker...");
-      try {
-        const res = await fetch("/api/v1/esp32/speaker_test");
-        if (res.ok) {
-          showToast("✓ Speaker test tone ready on server (16kHz WAV for MAX98357A)");
-        } else {
-          showToast("Speaker test request failed", true);
-        }
-      } catch (e) {
-        showToast("Error requesting speaker test", true);
-      }
-    });
-  }
 }
 
 async function testSpeakerAudio() {
-  showToast("🔊 Requesting 440Hz test tone for ESP32 MAX98357A speaker...");
+  showToast("🔊 Testing speaker audio output (440Hz tone)...");
   try {
     const res = await fetch("/api/v1/esp32/speaker_test");
     if (res.ok) {
-      showToast("✓ Speaker test tone ready on server (16kHz WAV for MAX98357A)");
+      if (currentAudioMode === "laptop") {
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        playAudio(url);
+      }
+      showToast("✓ Speaker test tone ready (16kHz WAV)");
     } else {
       showToast("Speaker test request failed", true);
     }

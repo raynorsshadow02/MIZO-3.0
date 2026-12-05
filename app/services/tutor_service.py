@@ -50,28 +50,38 @@ class SubjectTutorService:
         """Clears old tutor state when user starts a fresh study session."""
         if session_id:
             cls._session_active_topics.pop(session_id, None)
-            keys_to_remove = [k for k in cls._active_quizzes if k.startswith(f"{session_id}_") or f"_{session_id}_" in k]
-            for k in keys_to_remove:
+            for k in [k for k in cls._active_quizzes if k.startswith(f"{session_id}_") or f"_{session_id}_" in k]:
                 cls._active_quizzes.pop(k, None)
-            for k in list(cls._pending_out_of_syllabus.keys()):
-                if session_id in k:
-                    cls._pending_out_of_syllabus.pop(k, None)
-        else:
+            for k in [k for k in cls._pending_out_of_syllabus if session_id in k]:
+                cls._pending_out_of_syllabus.pop(k, None)
+        elif student_id is None:
             cls._session_active_topics.clear()
             cls._active_quizzes.clear()
             cls._pending_out_of_syllabus.clear()
 
         conn = get_connection()
-        cursor = conn.cursor()
-        if student_id:
-            for k in list(cls._pending_out_of_syllabus.keys()):
-                if k.startswith(f"{student_id}_") or k.startswith(f"{student_id}"):
-                    cls._pending_out_of_syllabus.pop(k, None)
-            cursor.execute("UPDATE student_subject_progress SET current_topic_id = NULL WHERE student_id = ?", (student_id,))
-        else:
-            cursor.execute("UPDATE student_subject_progress SET current_topic_id = NULL")
-        conn.commit()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            if student_id:
+                if not session_id:
+                    cursor.execute("SELECT session_id FROM learning_sessions WHERE student_id = ?", (student_id,))
+                    student_sids = [r[0] for r in cursor.fetchall()]
+                    for sid in student_sids:
+                        cls._session_active_topics.pop(sid, None)
+                        for k in [k for k in cls._active_quizzes if k.startswith(f"{sid}_") or f"_{sid}_" in k]:
+                            cls._active_quizzes.pop(k, None)
+                    for k in list(cls._pending_out_of_syllabus.keys()):
+                        if k.startswith(f"{student_id}_") or k.startswith(f"{student_id}") or any(sid in k for sid in student_sids):
+                            cls._pending_out_of_syllabus.pop(k, None)
+                cursor.execute("UPDATE student_subject_progress SET current_topic_id = NULL WHERE student_id = ?", (student_id,))
+            else:
+                cursor.execute("UPDATE student_subject_progress SET current_topic_id = NULL")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
 
     @classmethod
@@ -204,15 +214,17 @@ class SubjectTutorService:
         if not subject:
             # Check any existing subject with progress
             conn = get_connection()
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT subject_id, current_unit_id, current_topic_id 
-                FROM student_subject_progress 
-                WHERE student_id = ? 
-                ORDER BY updated_at DESC LIMIT 1
-            """, (student_id,))
-            row = cursor.fetchone()
-            conn.close()
+            try:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    SELECT subject_id, current_unit_id, current_topic_id 
+                    FROM student_subject_progress 
+                    WHERE student_id = ? 
+                    ORDER BY updated_at DESC LIMIT 1
+                """, (student_id,))
+                row = cursor.fetchone()
+            finally:
+                conn.close()
             if row:
                 subject = get_subject(row["subject_id"])
                 if row["current_topic_id"]:
@@ -338,8 +350,12 @@ class SubjectTutorService:
         if any(ot in norm for ot in outside_triggers):
             return False, None, "Content outside your syllabus"
 
+        if not candidate and any(re.search(r"\b" + re.escape(cp) + r"\b", norm) for cp in control_phrases):
+            return True, None, None
+
         if candidate:
             # Check if candidate matches any topic or key term in current subject
+            cand_pat = re.compile(r"\b" + re.escape(candidate) + r"\b") if len(candidate) <= 4 else None
             for t in topics:
                 t_name = t["topic_name"].lower()
                 if candidate in t_name or t_name in candidate:
@@ -347,10 +363,11 @@ class SubjectTutorService:
                 # Check key terms
                 for kt in t.get("key_terms", []):
                     term = kt.get("term", "").lower() if isinstance(kt, dict) else str(kt).lower()
-                    if term and (candidate in term or term in candidate):
+                    if term and ((cand_pat.search(term) if cand_pat else candidate in term) or term in candidate):
                         return True, t, None
                 # Check content keywords
-                if candidate in t.get("content", "").lower():
+                content_lower = t.get("content", "").lower()
+                if cand_pat.search(content_lower) if cand_pat else (candidate in content_lower):
                     return True, t, None
 
             # Candidate topic was explicitly requested but does NOT exist in syllabus
@@ -693,13 +710,27 @@ class SubjectTutorService:
             return False, feedback
 
         # Check for matching keywords from expected keywords or correct answer
+        _quiz_stopwords = {
+            "what", "when", "where", "which", "that", "this", "with", "from", "have",
+            "does", "will", "would", "could", "should", "they", "their", "there",
+            "about", "into", "between", "through", "used", "using", "uses", "means",
+            "called", "known", "system", "systems", "robot", "robots", "robotics",
+            "type", "types", "concept", "topic", "question", "answer", "think", "maybe"
+        }
+        q_words = set(w for w in re.findall(r'\b\w+\b', (quiz_data.get("question") or "").lower()) if len(w) > 3)
         matches = [kw for kw in expected if kw.lower() in clean]
-        words_in_ans = [w for w in re.findall(r'\b\w+\b', clean) if len(w) > 3]
-        correct_words = [w for w in re.findall(r'\b\w+\b', correct_ans.lower()) if len(w) > 3]
+        words_in_ans = [
+            w for w in re.findall(r'\b\w+\b', clean)
+            if len(w) > 3 and w not in _quiz_stopwords and w not in q_words
+        ]
+        correct_words = [
+            w for w in re.findall(r'\b\w+\b', correct_ans.lower())
+            if len(w) > 3 and w not in _quiz_stopwords and w not in q_words
+        ]
         ans_overlap = [w for w in words_in_ans if w in correct_words]
 
-        # In robotics/kinematics, support angle/hand/position; in other subjects, rely on source overlap
-        if len(matches) >= 1 or len(ans_overlap) >= 1:
+        min_overlap = 1 if len(correct_words) <= 2 else 2
+        if len(matches) >= 1 or (len(ans_overlap) >= min_overlap and len(ans_overlap) > 0):
             feedback = (
                 f"Spot on! That's correct. 👍\n\n"
                 f"You accurately captured the concept of {name} from your uploaded material.\n\n"
@@ -929,6 +960,7 @@ class SubjectTutorService:
         selected_topic = cls.detect_topic_selection(subject["id"], user_text)
         if selected_topic and (not topic or selected_topic["id"] != topic["id"]):
             topic = selected_topic
+            cls.set_active_subject_and_topic(student_id, session_id, subject["id"], topic["id"])
             has_eq_or_num = any(kw in norm_text for kw in ["numerical example", "equation", "equations", "formula", "two-link", "two link", "robot arm", "step by step", "calculation", "with numbers"])
             if has_eq_or_num:
                 reply = f"Now focusing on {topic['topic_name']}.\n\n" + cls.get_next_teaching_progression(topic, student_id=student_id, session_id=session_id)

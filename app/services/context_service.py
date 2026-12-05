@@ -231,21 +231,22 @@ def detect_conversation_intent(text: str, prev_mizo_question: Optional[str] = No
 # ---------------------------------------------------------------------------
 # 2. Durable Memory Creation (Section 28)
 # ---------------------------------------------------------------------------
+_CLAUSE_STOP = r"(?=\s+(?:and\s+(?:i|my)|because|since|but\s+(?:i|my)|although|so\b)|[.,!?;]|$)"
 DURABLE_PATTERNS = [
     # "My favorite character is Zoro"
-    (r"\bmy favorite character is\s+([A-Za-z0-9\s\-]+)", "favorite_things", "favorite_character"),
+    (rf"\bmy favorite character is\s+([A-Za-z0-9][A-Za-z0-9\s\-]{{0,50}}?){_CLAUSE_STOP}", "favorite_things", "favorite_character"),
     # "My favorite anime is One Piece"
-    (r"\bmy favorite anime is\s+([A-Za-z0-9\s\-]+)", "favorite_things", "favorite_anime"),
+    (rf"\bmy favorite anime is\s+([A-Za-z0-9][A-Za-z0-9\s\-]{{0,50}}?){_CLAUSE_STOP}", "favorite_things", "favorite_anime"),
     # "My favorite food is chicken"
-    (r"\bmy favorite food is\s+([A-Za-z0-9\s\-]+)", "favorite_things", "favorite_food"),
+    (rf"\bmy favorite food is\s+([A-Za-z0-9][A-Za-z0-9\s\-]{{0,50}}?){_CLAUSE_STOP}", "favorite_things", "favorite_food"),
     # "My favorite color is blue"
-    (r"\bmy favorite color is\s+([A-Za-z0-9\s\-]+)", "favorite_things", "favorite_color"),
+    (rf"\bmy favorite color is\s+([A-Za-z0-9][A-Za-z0-9\s\-]{{0,50}}?){_CLAUSE_STOP}", "favorite_things", "favorite_color"),
     # "My favorite book is Harry Potter"
-    (r"\bmy favorite book is\s+([A-Za-z0-9\s\-]+)", "favorite_things", "favorite_book"),
+    (rf"\bmy favorite book is\s+([A-Za-z0-9][A-Za-z0-9\s\-]{{0,50}}?){_CLAUSE_STOP}", "favorite_things", "favorite_book"),
     # "My favorite hobby is robotics"
-    (r"\bmy favorite hobby is\s+([A-Za-z0-9\s\-]+)", "favorite_things", "favorite_hobby"),
+    (rf"\bmy favorite hobby is\s+([A-Za-z0-9][A-Za-z0-9\s\-]{{0,50}}?){_CLAUSE_STOP}", "favorite_things", "favorite_hobby"),
     # "Please remember that I like ..."
-    (r"\b(?:please )?remember that i (?:like|love|study|work as|am a)\s+([A-Za-z0-9\s\-]+)", "durable_memories", "general_fact")
+    (rf"\b(?:please )?remember that i (?:like|love|study|work as|am a)\s+([A-Za-z0-9][A-Za-z0-9\s\-]{{0,50}}?){_CLAUSE_STOP}", "durable_memories", "general_fact")
 ]
 
 
@@ -259,17 +260,16 @@ def extract_durable_facts(text: str) -> Optional[Tuple[str, str, str]]:
         return None
 
     clean = text.strip()
-    clean_lower = clean.lower()
 
     for pattern, cat, key in DURABLE_PATTERNS:
-        m = re.search(pattern, clean_lower, re.IGNORECASE)
+        m = re.search(pattern, clean, re.IGNORECASE)
         if m:
             val = m.group(1).strip()
             # Clean trailing punctuation
             val = re.sub(r"[.,!?;]+$", "", val).strip()
             if len(val) >= 2:
-                # Capitalize words appropriately
-                val_cap = " ".join([w.capitalize() for w in val.split()])
+                # Preserve intentional uppercase/acronyms (e.g. AI, ESP32) while capitalizing plain lowercase words
+                val_cap = " ".join([w if any(c.isupper() for c in w) else w.capitalize() for w in val.split()])
                 return (cat, key, val_cap)
 
     return None
@@ -301,7 +301,7 @@ KNOWN_TOPIC_DOMAINS = {
     },
     "robotics": {
         "subtopics": {
-            "Mizo robot": ["mizo", "robot", "esp32", "hardware", "microcontroller"],
+            "Mizo robot": ["mizo robot", "robot", "esp32", "hardware", "microcontroller"],
             "Artificial Intelligence": ["ai", "machine learning", "neural network", "deep learning", "llm"]
         },
         "general_keywords": ["robotics", "sensors", "electronics", "motor"]
@@ -358,7 +358,10 @@ def extract_topic_and_entities(
     is_move_on = any(re.search(pat, clean_lower) for pat in MOVE_ON_PATTERNS)
     is_topic_change = is_move_on or any(re.search(pat, clean_lower) for pat in TOPIC_CHANGE_PATTERNS)
     if is_topic_change:
-        return "", "", []
+        # Clear prior topic context, then continue so an explicit new topic in the same sentence still takes effect.
+        current_topic = ""
+        current_subtopic = ""
+        entities = []
 
     # Check for standalone courtesy (e.g. "Thank you", "Thanks")
     is_courtesy = any(re.search(pat, clean_lower) for pat in COURTESY_PATTERNS)
@@ -498,9 +501,19 @@ def update_conversation_topic_state(
                 update_student(student_id, {"durable_memories": durs})
                 logger.info(f"[DURABLE_MEMORY] Saved durable fact: {val} for student {student_id}")
 
-        # Also persist to memories table
+        # Also persist to memories table (replacing older entry for the same favorite key)
         try:
-            from app.db.database import save_durable_memory
+            from app.db.database import save_durable_memory, get_connection
+            if cat == "favorite_things":
+                conn = get_connection()
+                try:
+                    conn.execute(
+                        "DELETE FROM memories WHERE student_id = ? AND category = 'favorite_things' AND memory_text LIKE ?",
+                        (student_id, f"{key}: %")
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
             save_durable_memory(
                 student_id=student_id,
                 memory_text=f"{key}: {val}" if cat == "favorite_things" else val,

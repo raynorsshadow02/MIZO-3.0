@@ -1,7 +1,9 @@
-import uuid
+from pathlib import Path
 from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Query, Body
+import asyncio
+from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException, Query, Body
 from pydantic import BaseModel
+from app.services.security import verify_admin_access, safe_upload_path
 
 from app.config import settings
 from app.db.database import (
@@ -21,7 +23,11 @@ from app.db.database import (
 from app.services.study_document_service import study_doc_service
 from app.services.tutor_service import tutor_service
 
-router = APIRouter(prefix="/api/v1/study", tags=["Study Agent & Material-Based Teaching"])
+router = APIRouter(
+    prefix="/api/v1/study",
+    tags=["Study Agent & Material-Based Teaching"],
+    dependencies=[Depends(verify_admin_access)],
+)
 
 
 class StudyChatRequest(BaseModel):
@@ -62,30 +68,41 @@ async def upload_study_material(
     content_bytes = await file.read()
     file_size = len(content_bytes)
 
-    # 1. Validation: file type & size
-    is_valid, err_msg = study_doc_service.validate_file(filename, file_size)
+    # 1. Validation: filename, file type & size
+    saved_path = safe_upload_path(settings.UPLOAD_DIR, filename, fallback="syllabus.pdf")
+    clean_filename = Path(filename).name
+    is_valid, err_msg = study_doc_service.validate_file(clean_filename, file_size)
     if not is_valid:
         raise HTTPException(status_code=400, detail=err_msg)
 
-    # 2. Save file temporarily
-    safe_name = f"{uuid.uuid4().hex[:6]}_{filename}"
-    saved_path = settings.UPLOAD_DIR / safe_name
+    # 2. Save file inside UPLOAD_DIR
     with open(saved_path, "wb") as f:
         f.write(content_bytes)
 
     # 3. Process, index, and load into syllabus hierarchy
     try:
-        result = study_doc_service.index_and_load_study_material(
+        result = await asyncio.to_thread(
+            study_doc_service.index_and_load_study_material,
             file_path=saved_path,
-            original_filename=filename,
+            original_filename=clean_filename,
             student_id=final_student_id,
             target_subject_id=final_subject_id
         )
         return result
     except ValueError as val_err:
+        if saved_path.exists():
+            try:
+                saved_path.unlink()
+            except Exception:
+                pass
         raise HTTPException(status_code=400, detail=str(val_err))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to process study material: {str(e)}")
+    except Exception:
+        if saved_path.exists():
+            try:
+                saved_path.unlink()
+            except Exception:
+                pass
+        raise HTTPException(status_code=500, detail="Failed to process study material")
 
 
 @router.get("/documents")
@@ -123,12 +140,26 @@ async def study_chat(req: StudyChatRequest):
             topic_name_or_id=req.topic_id
         )
 
+    # Handle optional explicit UI actions cleanly before processing turn
+    user_message_for_tutor = req.message
+    if req.action:
+        action_map = {
+            "explain_simply": "Explain it very simply",
+            "example": "Give me an example",
+            "quiz": "Quiz me",
+            "next_topic": "Next topic",
+        }
+        if req.action == "mark_complete" and req.topic_id and req.subject_id:
+            mark_topic_completed(student_id=student_id, subject_id=req.subject_id, topic_name_or_id=req.topic_id)
+        elif req.action in action_map and not req.message.strip():
+            user_message_for_tutor = action_map[req.action]
+
     # Record incoming user message in conversation history
     add_conversation_message(
         student_id=student_id,
         session_id=session_id,
         role="user",
-        content=req.message,
+        content=user_message_for_tutor,
         learning_mode="tutor"
     )
 
@@ -136,7 +167,7 @@ async def study_chat(req: StudyChatRequest):
     tutor_turn = await tutor_service.process_tutor_turn(
         student_id=student_id,
         session_id=session_id,
-        user_text=req.message,
+        user_text=user_message_for_tutor,
         current_difficulty=1
     )
 
@@ -156,10 +187,15 @@ async def study_chat(req: StudyChatRequest):
         intent=intent
     )
 
-    # Fetch updated subject progress
+    # Fetch updated subject progress using req.subject_id or active session subject
     prog = {}
-    if req.subject_id:
-        prog = get_or_create_student_subject_progress(student_id, req.subject_id)
+    resolved_sub_id = req.subject_id
+    if not resolved_sub_id:
+        active_sub, _ = tutor_service.get_current_subject_and_topic(student_id, session_id)
+        if active_sub:
+            resolved_sub_id = active_sub.get("id")
+    if resolved_sub_id:
+        prog = get_or_create_student_subject_progress(student_id, resolved_sub_id)
 
     return StudyChatResponse(
         success=True,

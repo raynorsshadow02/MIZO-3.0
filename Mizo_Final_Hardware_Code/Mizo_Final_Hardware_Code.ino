@@ -101,16 +101,26 @@
 
 
 // Mizo Cloud Server Configuration
+#ifdef SECRET_SERVER_IP
+  const char* MIZO_SERVER_IP   = SECRET_SERVER_IP;
+#else
+  const char* MIZO_SERVER_IP   = "10.60.84.52";
+#endif
 
-const char* MIZO_SERVER_IP   = "10.211.4.52";
+#ifdef SECRET_SERVER_PORT
+  const int   MIZO_SERVER_PORT = SECRET_SERVER_PORT;
+#else
+  const int   MIZO_SERVER_PORT = 8000;
+#endif
 
-const int   MIZO_SERVER_PORT = 8000;
 
 
-
-// Device API key (Configured in Mizo Admin)
-
-const char* DEVICE_API_KEY   = "mizo_esp32_secret_key_123";
+// Device API key (Configured in Mizo Admin or secrets.h)
+#ifdef SECRET_DEVICE_API_KEY
+  const char* DEVICE_API_KEY = SECRET_DEVICE_API_KEY;
+#else
+  const char* DEVICE_API_KEY = "CHANGE_ME_DEVICE_API_KEY";
+#endif
 
 
 
@@ -169,6 +179,7 @@ const char* DEVICE_API_KEY   = "mizo_esp32_secret_key_123";
 #define REQUIRED_CONSECUTIVE_HITS  2
 
 #define VAD_COOLDOWN_MS            1500
+#define PLAYBACK_GAIN              1.00f  // Unity gain: server outputs -10 dBFS compressed speech @ -1.1 dBFS peak ceiling
 
 
 
@@ -181,6 +192,8 @@ unsigned long vad_cooldown_until = 0;
 int consecutive_speech_hits = 0;
 
 bool is_test_running = false;
+
+uint32_t currentSpkSampleRate = SAMPLE_RATE;
 
 
 
@@ -294,7 +307,7 @@ void setupI2SSpeaker() {
 
         .dma_buf_count = 8,
 
-        .dma_buf_len = 512,
+        .dma_buf_len = 1024, // 8 x 1024 stereo frames = 32KB (~512ms cushion against Wi-Fi jitter)
 
         .use_apll = false,
 
@@ -407,7 +420,7 @@ void setupWavHeader(byte* header, int totalDataLen) {
 // ---------------------------------------------------------------------------------
 
 void testSpeaker() {
-    Serial.println("\n🔊 [MAX98357A] Running speaker hardware audio self-test (440Hz tone @ amplitude 28000)...");
+    Serial.println("\n🔊 [MAX98357A] Running speaker hardware audio self-test (440Hz tone @ amplitude 20000)...");
     const int freq = 440;
     const int num_samples = SAMPLE_RATE / 2; // 0.5s duration
     int16_t stereo_buffer[512]; // 256 stereo pairs
@@ -418,7 +431,7 @@ void testSpeaker() {
         int chunk_samples = min(256, num_samples - sample_idx);
         for (int i = 0; i < chunk_samples; i++) {
             float t = (float)(sample_idx + i) / SAMPLE_RATE;
-            int16_t val = (int16_t)(sin(2 * 3.14159265 * freq * t) * 28000);
+            int16_t val = (int16_t)(sin(2 * 3.14159265 * freq * t) * 20000);
             stereo_buffer[2 * i]     = val; // Left
             stereo_buffer[2 * i + 1] = val; // Right
         }
@@ -538,6 +551,7 @@ void recordSpeechAudio(int16_t* dest_buffer, size_t total_samples) {
 // ---------------------------------------------------------------------------------
 
 void runMicAndSpeakerTest() {
+  
 
     if (is_test_running) return;
 
@@ -882,127 +896,247 @@ void runMicAndSpeakerTest() {
 
 
     // 9. Handle WAV Audio stream response
-
-    Serial.println("\n🔊 [RESPONSE FORMAT] Valid audio/wav stream detected! Inspecting WAV header...");
-
-    uint8_t wavHdr[44];
-
-    size_t hdrRead = 0;
-
-    unsigned long hdrTimeout = millis() + 5000;
-
-    while (hdrRead < 44 && client.connected() && millis() < hdrTimeout) {
-
-        if (client.available()) {
-
-            wavHdr[hdrRead++] = client.read();
-
-        } else {
-
-            delay(2);
-
+    Serial.println("\n🔊 [RESPONSE FORMAT] Valid audio/wav stream detected! Parsing RIFF/WAV chunks...");
+    auto readExactStream = [&](uint8_t* dst, size_t len, unsigned long timeoutMs) -> size_t {
+        size_t got = 0;
+        unsigned long deadline = millis() + timeoutMs;
+        while (got < len && (client.connected() || client.available()) && millis() < deadline) {
+            int av = client.available();
+            if (av > 0) {
+                int chunk = min((int)av, (int)(len - got));
+                int r = client.readBytes((char*)(dst + got), chunk);
+                if (r > 0) {
+                    got += (size_t)r;
+                    deadline = millis() + timeoutMs;
+                }
+            } else {
+                delay(2);
+            }
         }
+        return got;
+    };
 
-    }
-
-
-
-    if (hdrRead < 44) {
-
-        Serial.println("❌ Incomplete WAV header received from server!");
-
+    uint8_t riffHdr[12];
+    if (readExactStream(riffHdr, 12, 5000) < 12) {
+        Serial.println("❌ Incomplete RIFF/WAV header received from server!");
         client.stop();
-
         is_test_running = false;
-
         return;
-
     }
 
-
-
-    // Inspect RIFF and WAVE magic bytes
-
-    if (wavHdr[0] != 'R' || wavHdr[1] != 'I' || wavHdr[2] != 'F' || wavHdr[3] != 'F' ||
-
-        wavHdr[8] != 'W' || wavHdr[9] != 'A' || wavHdr[10] != 'V' || wavHdr[11] != 'E') {
-
+    if (riffHdr[0] != 'R' || riffHdr[1] != 'I' || riffHdr[2] != 'F' || riffHdr[3] != 'F' ||
+        riffHdr[8] != 'W' || riffHdr[9] != 'A' || riffHdr[10] != 'V' || riffHdr[11] != 'E') {
         Serial.println("❌ Invalid WAV header (Missing RIFF/WAVE magic bytes)! Aborting playback.");
-
         client.stop();
-
         is_test_running = false;
-
         return;
-
     }
 
+    bool foundFmt = false;
+    bool foundData = false;
+    uint16_t audioFormat = 0;
+    uint16_t numChannels = 0;
+    uint32_t wavSampleRate = 0;
+    uint16_t bitsPerSample = 0;
+    uint32_t wavDataSize = 0;
+    uint8_t chunkHdr[8];
 
+    while (!foundData && readExactStream(chunkHdr, 8, 5000) == 8) {
+        uint32_t chunkSize = (uint32_t)chunkHdr[4]
+                           | ((uint32_t)chunkHdr[5] << 8)
+                           | ((uint32_t)chunkHdr[6] << 16)
+                           | ((uint32_t)chunkHdr[7] << 24);
 
-    uint16_t audioFormat   = wavHdr[20] | (wavHdr[21] << 8);
+        if (chunkHdr[0] == 'f' && chunkHdr[1] == 'm' && chunkHdr[2] == 't' && chunkHdr[3] == ' ') {
+            if (chunkSize < 16 || chunkSize > 256) {
+                Serial.printf("❌ Invalid fmt chunk size: %u\n", chunkSize);
+                client.stop();
+                is_test_running = false;
+                return;
+            }
+            uint8_t fmtBuf[256];
+            if (readExactStream(fmtBuf, chunkSize, 5000) < chunkSize) {
+                Serial.println("❌ Incomplete fmt chunk!");
+                client.stop();
+                is_test_running = false;
+                return;
+            }
+            audioFormat   = fmtBuf[0] | (fmtBuf[1] << 8);
+            numChannels   = fmtBuf[2] | (fmtBuf[3] << 8);
+            wavSampleRate = (uint32_t)fmtBuf[4] | ((uint32_t)fmtBuf[5] << 8) | ((uint32_t)fmtBuf[6] << 16) | ((uint32_t)fmtBuf[7] << 24);
+            bitsPerSample = fmtBuf[14] | (fmtBuf[15] << 8);
+            foundFmt = true;
+            if (chunkSize % 2 != 0) {
+                uint8_t pad = 0;
+                readExactStream(&pad, 1, 1000);
+            }
+        } else if (chunkHdr[0] == 'd' && chunkHdr[1] == 'a' && chunkHdr[2] == 't' && chunkHdr[3] == 'a') {
+            wavDataSize = chunkSize;
+            foundData = true;
+        } else {
+            uint32_t toSkip = chunkSize + (chunkSize % 2);
+            uint8_t discardBuf[64];
+            while (toSkip > 0) {
+                size_t step = min((size_t)toSkip, sizeof(discardBuf));
+                if (readExactStream(discardBuf, step, 3000) < step) break;
+                toSkip -= step;
+            }
+        }
+    }
 
-    uint16_t numChannels   = wavHdr[22] | (wavHdr[23] << 8);
+    if (!foundFmt || !foundData) {
+        Serial.println("❌ Missing fmt or data subchunk in WAV response!");
+        client.stop();
+        is_test_running = false;
+        return;
+    }
 
-    uint32_t wavSampleRate = wavHdr[24] | (wavHdr[25] << 8) | (wavHdr[26] << 16) | (wavHdr[27] << 24);
+    Serial.printf("✓ Valid WAV Header: Format=%u (PCM), Channels=%u, Rate=%u Hz, Bits=%u, DataBytes=%u\n",
+                  audioFormat, numChannels, wavSampleRate, bitsPerSample, wavDataSize);
 
-    uint16_t bitsPerSample = wavHdr[34] | (wavHdr[35] << 8);
+    if (audioFormat != 1 || bitsPerSample != 16 ||
+        (numChannels != 1 && numChannels != 2) ||
+        wavSampleRate < 8000 || wavSampleRate > 48000) {
+        Serial.println("❌ Unsupported WAV format!");
+        client.stop();
+        is_test_running = false;
+        return;
+    }
 
-
-
-    Serial.printf("✓ Valid WAV Header: Format=%u (PCM), Channels=%u, Rate=%u Hz, Bits=%u\n",
-
-                  audioFormat, numChannels, wavSampleRate, bitsPerSample);
-
-
+    // Reconfigure speaker clock only when incoming sample rate differs (avoids PLL/clock glitches)
+    if (wavSampleRate != currentSpkSampleRate) {
+        i2s_set_sample_rates(I2S_SPK_PORT, wavSampleRate);
+        currentSpkSampleRate = wavSampleRate;
+    }
+    Serial.printf("Speaker sample rate: %u Hz (Gain: %.2fx)\n", wavSampleRate, PLAYBACK_GAIN);
 
     // Stream PCM payload directly to MAX98357A I2S DAC speaker
-
     Serial.println("🔊 Streaming audio reply through MAX98357A speaker...");
 
-    uint8_t audioChunk[1024];
+    // Pre-buffer up to 12288 bytes (~384ms @ 16kHz mono), releasing early if WAV is smaller
+    i2s_zero_dma_buffer(I2S_SPK_PORT);
+    size_t targetPrebuffer = 12288;
+    if (wavDataSize > 0 && wavDataSize < targetPrebuffer) {
+        targetPrebuffer = wavDataSize;
+    }
+    unsigned long prebufferTimeout = millis() + 900;
+    while (client.connected() && (size_t)client.available() < targetPrebuffer && millis() < prebufferTimeout) {
+        delay(5);
+    }
 
-    size_t bytes_written = 0;
-
+    static uint8_t audioChunk[2048];   // 2KB HTTP network reads (off loopTask stack)
+    static int16_t stereoBuffer[2048]; // Stereo 16-bit I2S frame buffer (off loopTask stack)
+    size_t total_pcm_received = 0;
     size_t total_played = 0;
+    uint32_t underrun_count = 0;
+    uint8_t leftoverBytes[4] = {0, 0, 0, 0};
+    int leftoverCount = 0;
+    const int frameAlignBytes = (numChannels == 2) ? 4 : 2;
+    unsigned long lastDataAt = millis();
+    unsigned long streamWatchdog = millis() + 30000;
 
-    unsigned long streamWatchdog = millis() + 25000;
+    while (millis() < streamWatchdog) {
+        if (wavDataSize > 0 && total_pcm_received >= wavDataSize) {
+            break;
+        }
+        size_t avail = (size_t)client.available();
+        if (avail == 0) {
+            if (!client.connected()) {
+                break;
+            }
+            if ((millis() - lastDataAt) > 40 && total_pcm_received > 0) {
+                underrun_count++;
+            }
+            delay(2);
+            continue;
+        }
 
+        int offset = leftoverCount;
+        for (int i = 0; i < leftoverCount; i++) {
+            audioChunk[i] = leftoverBytes[i];
+        }
+        leftoverCount = 0;
 
-
-    while ((client.connected() || client.available()) && millis() < streamWatchdog) {
-
-        size_t avail = client.available();
-
-        if (avail > 0) {
-            int toRead = min((int)avail, (int)sizeof(audioChunk));
-            if (toRead % 2 != 0) toRead--;
-            if (toRead <= 0) toRead = 2;
-
-            int readBytes = client.readBytes((char*)audioChunk, toRead);
+        size_t maxNetRead = sizeof(audioChunk) - (size_t)offset;
+        if (wavDataSize > 0) {
+            size_t remaining = wavDataSize - total_pcm_received;
+            if (maxNetRead > remaining) maxNetRead = remaining;
+        }
+        int toRead = min((int)avail, (int)maxNetRead);
+        int readBytes = 0;
+        if (toRead > 0) {
+            readBytes = client.readBytes((char*)(audioChunk + offset), toRead);
             if (readBytes > 0) {
-                int16_t* pcm_samples = (int16_t*)audioChunk;
-                int count = readBytes / sizeof(int16_t);
-                int16_t stereoBuffer[512];
+                total_pcm_received += (size_t)readBytes;
+                lastDataAt = millis();
+            }
+        }
+
+        int totalBytes = offset + readBytes;
+        int rem = totalBytes % frameAlignBytes;
+        if (rem != 0) {
+            for (int i = 0; i < rem; i++) {
+                leftoverBytes[i] = audioChunk[totalBytes - rem + i];
+            }
+            leftoverCount = rem;
+            totalBytes -= rem;
+        }
+
+        if (totalBytes > 0) {
+            int16_t* pcm_samples = (int16_t*)audioChunk;
+            int count = totalBytes / sizeof(int16_t);
+            size_t out_bytes = 0;
+            if (numChannels == 2) {
+                int even_count = count - (count % 2);
+                for (int i = 0; i < even_count; i++) {
+                    stereoBuffer[i] = applyGainAndClamp(pcm_samples[i], PLAYBACK_GAIN);
+                }
+                out_bytes = (size_t)even_count * sizeof(int16_t);
+            } else {
                 for (int i = 0; i < count; i++) {
-                    int16_t sample = applyGainAndClamp(pcm_samples[i], 1.50f);
+                    int16_t sample = applyGainAndClamp(pcm_samples[i], PLAYBACK_GAIN);
                     stereoBuffer[2 * i]     = sample; // Left
                     stereoBuffer[2 * i + 1] = sample; // Right
                 }
-                i2s_write(I2S_SPK_PORT, stereoBuffer, count * 2 * sizeof(int16_t), &bytes_written, portMAX_DELAY);
-                total_played += bytes_written;
-                streamWatchdog = millis() + 5000;
+                out_bytes = (size_t)count * 2 * sizeof(int16_t);
             }
-        } else {
 
-            delay(2);
-
+            size_t written_offset = 0;
+            const uint8_t* out_ptr = (const uint8_t*)stereoBuffer;
+            while (written_offset < out_bytes) {
+                size_t bytes_written = 0;
+                esp_err_t w_err = i2s_write(
+                    I2S_SPK_PORT,
+                    out_ptr + written_offset,
+                    out_bytes - written_offset,
+                    &bytes_written,
+                    portMAX_DELAY
+                );
+                if (w_err != ESP_OK) {
+                    delay(1);
+                    break;
+                }
+                if (bytes_written == 0) {
+                    delay(1);
+                    continue;
+                }
+                written_offset += bytes_written;
+                total_played += bytes_written;
+            }
+            streamWatchdog = millis() + 6000;
         }
-
     }
 
     client.stop();
-
-    Serial.printf("✓ Audio playback complete! (Played %u bytes through speaker)\n", total_played);
+    i2s_zero_dma_buffer(I2S_SPK_PORT);
+    i2s_zero_dma_buffer(I2S_MIC_PORT);
+    if (wavDataSize > 0 && total_pcm_received < wavDataSize) {
+        Serial.printf("⚠️ Incomplete WAV payload: received %u / %u bytes (underrun checks: %u)\n",
+                      total_pcm_received, wavDataSize, underrun_count);
+    } else {
+        Serial.printf("✓ Audio playback complete! Streamed %u PCM bytes (I2S TX: %u bytes, underruns: %u)\n",
+                      total_pcm_received, total_played, underrun_count);
+    }
 
     Serial.println("=============================================================");
 
@@ -1047,6 +1181,7 @@ bool detectSpeechActivity() {
 
 
     size_t slots_read = bytes_read / sizeof(int32_t);
+    if (slots_read == 0) return false;
 
     int32_t total_amplitude = 0;
 
@@ -1099,7 +1234,7 @@ void checkAndReconnectWiFi() {
     if (millis() - lastWiFiRetry < 10000UL) return;
 
     lastWiFiRetry = millis();
-    Serial.printf("[Wi-Fi] Disconnected (status=%d). Retrying hotspot connection...\\n",
+    Serial.printf("[Wi-Fi] Disconnected (status=%d). Retrying hotspot connection...\n",
                   (int)WiFi.status());
     WiFi.disconnect(false, false);
     delay(100);

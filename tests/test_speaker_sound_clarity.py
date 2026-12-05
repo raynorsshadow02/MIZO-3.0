@@ -72,3 +72,47 @@ async def test_synthesize_to_file_uses_maximized_volume():
     url, path = await tts_service.synthesize_to_file("Volume test reply", volume="+100%")
     assert url.startswith("/api/v1/esp32/audio/cache/")
     assert path.endswith(".wav")
+
+
+def test_convert_mp3_to_wav_excludes_pyav_plane_stride_padding(tmp_path):
+    """
+    Regression test for PyAV linesize padding hum (~36 Hz buzz):
+    Encoding a clean 440Hz MP3 and decoding via _convert_mp3_to_wav() must match
+    the true audio duration without inserting extra stride bytes per frame.
+    """
+    import av
+    import wave
+
+    mp3_path = tmp_path / "clean_tone.mp3"
+    wav_path = tmp_path / "clean_tone.wav"
+    sr = 24000
+    dur = 1.0
+    t = np.linspace(0, dur, int(sr * dur), endpoint=False)
+    pcm = (np.sin(2 * np.pi * 440 * t) * 12000).astype(np.int16)
+
+    out_c = av.open(str(mp3_path), mode="w")
+    stream = out_c.add_stream("mp3", rate=sr)
+    stream.layout = "mono"
+    frame = av.AudioFrame.from_ndarray(pcm.reshape(1, -1), format="s16", layout="mono")
+    frame.sample_rate = sr
+    for pkt in stream.encode(frame):
+        out_c.mux(pkt)
+    for pkt in stream.encode(None):
+        out_c.mux(pkt)
+    out_c.close()
+
+    TTSService._convert_mp3_to_wav(mp3_path, wav_path)
+    assert wav_path.exists()
+    with wave.open(str(wav_path), "rb") as wf:
+        out_sr = wf.getframerate()
+        out_n = wf.getnframes()
+        out_arr = np.frombuffer(wf.readframes(out_n), dtype=np.int16).astype(np.float32)
+
+    assert out_sr == 16000
+    # Old rf.planes[0] stride bug stretched 1.0s audio by ~16.7% (>18,600 samples)
+    assert abs(out_n - 16000) < 1200, f"Unexpected sample count {out_n}; possible PyAV stride padding!"
+    # Clean 440Hz tone must have negligible <120Hz buzz energy
+    fft = np.abs(np.fft.rfft(out_arr))
+    freqs = np.fft.rfftfreq(len(out_arr), 1.0 / out_sr)
+    low_buzz_pct = 100.0 * np.sum(fft[(freqs >= 20) & (freqs <= 120)] ** 2) / (np.sum(fft ** 2) + 1e-9)
+    assert low_buzz_pct < 0.5, f"Low-frequency buzz detected: {low_buzz_pct:.2f}%"

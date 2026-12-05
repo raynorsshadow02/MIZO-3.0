@@ -41,23 +41,24 @@
 // ---------------------------------------------------------------------------------
 #if __has_include("secrets.h")
   #include "secrets.h"
-  #ifndef SECRET_WIFI_SSID
-    #define SECRET_WIFI_SSID     "SHAHID-4G"
-  #endif
-  #ifndef SECRET_WIFI_PASSWORD
-    #define SECRET_WIFI_PASSWORD "kingshaikh"
-  #endif
+#endif
+
+#ifdef SECRET_WIFI_SSID
   const char* WIFI_SSID     = SECRET_WIFI_SSID;
+#else
+  const char* WIFI_SSID     = "YOUR_WIFI_SSID";
+#endif
+
+#ifdef SECRET_WIFI_PASSWORD
   const char* WIFI_PASSWORD = SECRET_WIFI_PASSWORD;
 #else
-  const char* WIFI_SSID     = "SHAHID-4G";
-  const char* WIFI_PASSWORD = "kingshaikh";
+  const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
 #endif
 
 #ifdef SECRET_SERVER_IP
   const char* MIZO_SERVER_IP   = SECRET_SERVER_IP;
 #else
-  const char* MIZO_SERVER_IP   = "10.211.4.52";
+  const char* MIZO_SERVER_IP   = "192.168.1.100";
 #endif
 
 #ifdef SECRET_SERVER_PORT
@@ -66,7 +67,11 @@
   const int   MIZO_SERVER_PORT = 8000;
 #endif
 
-const char* DEVICE_API_KEY     = "mizo_esp32_secret_key_123";
+#ifdef SECRET_DEVICE_API_KEY
+  const char* DEVICE_API_KEY   = SECRET_DEVICE_API_KEY;
+#else
+  const char* DEVICE_API_KEY   = "CHANGE_ME_DEVICE_API_KEY";
+#endif
 
 // ---------------------------------------------------------------------------------
 // 2. AUDIO & VAD CONFIGURATION
@@ -102,8 +107,8 @@ const char* DEVICE_API_KEY     = "mizo_esp32_secret_key_123";
 #define INACTIVITY_TIMEOUT_MS       35000   // 35s without speech in ACTIVE_LISTENING -> STANDBY
 
 // Speaker Volume & Clarity
-#define TEST_TONE_AMPLITUDE         28000   // 440Hz test sine tone (clean, punchy maximum volume)
-#define PLAYBACK_GAIN               1.50f   // +3.5 dB boosted playback gain with smooth saturation clamp
+#define TEST_TONE_AMPLITUDE         20000   // 440Hz test sine tone (clean, punchy, unclipped volume)
+#define PLAYBACK_GAIN               1.00f   // Pristine unity gain (MAX98357A 9dB/12dB hardware amplifier handles gain)
 
 // ---------------------------------------------------------------------------------
 // 3. EXPLICIT ROBOT STATES
@@ -574,28 +579,59 @@ bool sendAudioAndProcessResponse(size_t pcm_samples, bool in_standby) {
     Serial.printf("✓ [WAV] Format=%u (PCM), Channels=%u, Rate=%u Hz, Bits=%u\n",
                   audioFormat, numChannels, wavSampleRate, bitsPerSample);
 
-    // Stream PCM to MAX98357A speaker with gain & saturation protection
+    // Synchronize I2S clocking to WAV sample rate
+    if (wavSampleRate >= 8000 && wavSampleRate <= 48000) {
+        i2s_set_sample_rates(I2S_SPK_PORT, wavSampleRate);
+    }
+
+    // Stream PCM to MAX98357A speaker with byte-alignment protection and jitter pre-buffering
     transitionTo(STATE_SPEAKING, "playing_reply_audio");
-    Serial.printf("🔊 [PLAYBACK] Streaming audio through MAX98357A speaker (Gain: %.2fx, Dual-Drive)...\n", PLAYBACK_GAIN);
+    Serial.printf("🔊 [PLAYBACK] Streaming audio through MAX98357A speaker (Rate: %u Hz, Dual-Drive)...\n", wavSampleRate);
 
-    uint8_t rawChunk[512]; // Up to 256 mono samples
-    int16_t stereoBuffer[512]; // 256 stereo pairs
+    // Flush any leftover DMA samples before starting playback to eliminate startup pop
+    i2s_zero_dma_buffer(I2S_SPK_PORT);
+
+    // Pre-buffer up to 4096 bytes (~128ms) to prevent I2S DMA underruns across Wi-Fi jitter
+    unsigned long prebufferTimeout = millis() + 400;
+    while (client.connected() && client.available() < 4096 && millis() < prebufferTimeout) {
+        delay(5);
+    }
+
+    uint8_t rawChunk[512];      // Up to 256 mono samples
+    int16_t stereoBuffer[512];  // 256 stereo pairs
     size_t total_played = 0;
-    unsigned long streamWatchdog = millis() + 25000;
+    uint8_t leftoverByte = 0;
+    bool hasLeftover = false;
+    unsigned long streamWatchdog = millis() + 30000;
 
-    while ((client.connected() || client.available()) && millis() < streamWatchdog) {
+    while ((client.connected() || client.available() || hasLeftover) && millis() < streamWatchdog) {
         size_t avail = client.available();
-        if (avail > 0) {
-            // Read even number of bytes for 16-bit PCM
-            int toRead = min((int)avail, (int)sizeof(rawChunk));
-            if (toRead % 2 != 0) toRead--;
-            if (toRead <= 0) toRead = 2;
+        if (avail > 0 || hasLeftover) {
+            int offset = 0;
+            if (hasLeftover) {
+                rawChunk[0] = leftoverByte;
+                offset = 1;
+                hasLeftover = false;
+            }
 
-            int readBytes = client.readBytes((char*)rawChunk, toRead);
-            if (readBytes > 0) {
-                // Apply playback gain, saturation clamping, and drive both L and R channels
+            int toRead = min((int)avail, (int)(sizeof(rawChunk) - offset));
+            int readBytes = 0;
+            if (toRead > 0) {
+                readBytes = client.readBytes((char*)(rawChunk + offset), toRead);
+            }
+
+            int totalBytes = offset + readBytes;
+            // Robust 16-bit PCM byte alignment: preserve any odd byte for next read
+            // to permanently prevent high/low byte inversion static noise!
+            if (totalBytes % 2 != 0) {
+                leftoverByte = rawChunk[totalBytes - 1];
+                hasLeftover = true;
+                totalBytes--;
+            }
+
+            if (totalBytes > 0) {
                 int16_t* pcm_samples = (int16_t*)rawChunk;
-                int count = readBytes / sizeof(int16_t);
+                int count = totalBytes / sizeof(int16_t);
                 for (int i = 0; i < count; i++) {
                     int16_t sample = applyGainAndClamp(pcm_samples[i], PLAYBACK_GAIN);
                     stereoBuffer[2 * i]     = sample; // Left
@@ -605,10 +641,10 @@ bool sendAudioAndProcessResponse(size_t pcm_samples, bool in_standby) {
                 size_t bytes_written = 0;
                 i2s_write(I2S_SPK_PORT, stereoBuffer, count * 2 * sizeof(int16_t), &bytes_written, portMAX_DELAY);
                 total_played += bytes_written;
-                streamWatchdog = millis() + 5000;
+                streamWatchdog = millis() + 6000;
             }
         } else {
-            delay(2);
+            delay(1);
         }
     }
 

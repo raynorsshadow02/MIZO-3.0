@@ -1,6 +1,7 @@
 import logging
 from typing import Dict, Any
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from app.services.security import verify_admin_access
 from app.config import settings
 from app.db.database import (
     get_connection,
@@ -14,7 +15,11 @@ from app.services.llm_service import llm_service
 from app.services.memory_service import memory_manager
 
 logger = logging.getLogger("mizo.diagnostics")
-router = APIRouter(prefix="/api/v1/diagnostics", tags=["Diagnostics"])
+router = APIRouter(
+    prefix="/api/v1/diagnostics",
+    tags=["Diagnostics"],
+    dependencies=[Depends(verify_admin_access)],
+)
 
 
 @router.get("/onboarding")
@@ -26,13 +31,16 @@ async def get_onboarding_diagnostics() -> Dict[str, Any]:
     """
     # 1. Database check
     db_status = "ok"
+    conn = None
     try:
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute("SELECT 1")
-        conn.close()
     except Exception as e:
         db_status = f"error: {e}"
+    finally:
+        if conn is not None:
+            conn.close()
 
     # 2. Student profile & identity integrity check
     student = get_student(1) or {}
@@ -111,3 +119,16 @@ async def get_onboarding_diagnostics() -> Dict[str, Any]:
         "providers": providers_summary,
         "assessment": assessment_diag
     }
+
+
+@router.get("/latency")
+async def get_latency_diagnostics() -> Dict[str, Any]:
+    """
+    Returns end-to-end performance benchmarks and latency breakdown:
+    - Average, median (P50), P90, P95 for each stage
+    - LLM Time to First Token (TTFT)
+    - TTS audio synthesis latency
+    - End-to-end response time
+    """
+    from app.services.latency_tracker import latency_tracker
+    return latency_tracker.get_statistics()

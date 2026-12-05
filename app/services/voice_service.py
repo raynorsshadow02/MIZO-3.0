@@ -717,17 +717,19 @@ class VoiceManager:
     @property
     def microphone_active(self) -> bool:
         """Indicates whether microphone listener is active (active in all listening & standby states)."""
-        return self.state in [
-            VoiceState.WAKE_LISTENING, VoiceState.STANDBY, VoiceState.SNOOZED, VoiceState.SLEEP,
-            VoiceState.READY, VoiceState.ONBOARDING, VoiceState.ACTIVE_LISTENING,
-            VoiceState.LISTENING, VoiceState.CONVERSATION, VoiceState.ASSESSMENT,
-            VoiceState.ACTIVE_CONVERSATION
-        ]
+        with self._lock:
+            return self.state in [
+                VoiceState.WAKE_LISTENING, VoiceState.STANDBY, VoiceState.SNOOZED, VoiceState.SLEEP,
+                VoiceState.READY, VoiceState.ONBOARDING, VoiceState.ACTIVE_LISTENING,
+                VoiceState.LISTENING, VoiceState.CONVERSATION, VoiceState.ASSESSMENT,
+                VoiceState.ACTIVE_CONVERSATION
+            ]
 
     @property
     def is_processing(self) -> bool:
         """Indicates if state machine is actively performing inference."""
-        return self.state == VoiceState.PROCESSING
+        with self._lock:
+            return self.state == VoiceState.PROCESSING
 
     def begin_turn(self):
         """Marks that a voice/chat turn is actively being processed to prevent premature snoozing."""
@@ -802,15 +804,17 @@ class VoiceManager:
             else:
                 self.log(f"State: {new_state.value}")
 
-            # Notify listeners if any
-            for cb in self._state_callbacks:
-                try:
-                    cb(new_state)
-                except Exception:
-                    pass
+            # Notify listeners if any (copy under lock so callbacks cannot observe partial mutation)
+            callbacks = list(self._state_callbacks)
+        for cb in callbacks:
+            try:
+                cb(new_state)
+            except Exception:
+                pass
 
     def add_state_listener(self, callback: Callable[[VoiceState], None]):
-        self._state_callbacks.append(callback)
+        with self._lock:
+            self._state_callbacks.append(callback)
 
     def start_wake_listener(self):
         """
@@ -905,17 +909,18 @@ class VoiceManager:
         - Halts TTS playback immediately
         - Transitions to ACTIVE_CONVERSATION (or WAKE_LISTENING if user said 'Stop Mizo')
         """
-        self.log("User speech detected during TTS.")
-        self.log("Interrupting TTS.")
-        self.is_interrupted = True
-        self.stop_current_playback()
-        self.log("Playback interrupted.")
+        with self._lock:
+            self.log("User speech detected during TTS.")
+            self.log("Interrupting TTS.")
+            self.is_interrupted = True
+            self.stop_current_playback()
+            self.log("Playback interrupted.")
 
-        if is_stop_command(speech_text):
-            self.handle_stop_command()
-        else:
-            self.touch_interaction()
-            self.transition_to(VoiceState.ACTIVE_CONVERSATION, "barge_in_interruption")
+            if is_stop_command(speech_text):
+                self.handle_stop_command()
+            else:
+                self.touch_interaction()
+                self.transition_to(VoiceState.ACTIVE_CONVERSATION, "barge_in_interruption")
 
     def handle_stop_command(self):
         """
@@ -925,17 +930,18 @@ class VoiceManager:
         - Transitions state to WAKE_LISTENING
         - Keeps wake listener and microphone active
         """
-        self.log("Stop command detected")
-        self.log("Stop command detected.")
-        self.log("Stopping TTS...")
-        self.log("Cancelling current response...")
-        self.is_interrupted = True
-        self.stop_current_playback()
-        self.log("Playback interrupted.")
-        self._manual_activation_active = False
-        self._manual_activation_timestamp = 0.0
-        self.transition_to(VoiceState.WAKE_LISTENING, "stop_command")
-        self.log("Wake listener resumed.")
+        with self._lock:
+            self.log("Stop command detected")
+            self.log("Stop command detected.")
+            self.log("Stopping TTS...")
+            self.log("Cancelling current response...")
+            self.is_interrupted = True
+            self.stop_current_playback()
+            self.log("Playback interrupted.")
+            self._manual_activation_active = False
+            self._manual_activation_timestamp = 0.0
+            self.transition_to(VoiceState.WAKE_LISTENING, "stop_command")
+            self.log("Wake listener resumed.")
 
     def enter_snooze(self):
         """
@@ -991,12 +997,13 @@ class VoiceManager:
 
     def stop_current_playback(self):
         """Halts running audio playback process/stream."""
-        if self._playback_process:
-            try:
-                self._playback_process.terminate()
-            except Exception:
-                pass
-            self._playback_process = None
+        with self._lock:
+            if self._playback_process:
+                try:
+                    self._playback_process.terminate()
+                except Exception:
+                    pass
+                self._playback_process = None
 
 
 def run_continuous_standby_listener(

@@ -455,6 +455,8 @@ class ESP32ChatResponse(BaseModel):
     voice_state: Optional[str] = None
     route: Optional[str] = None
     active_section: Optional[str] = None
+    latency_breakdown: Optional[Dict[str, float]] = None
+    response_time_ms: Optional[float] = None
 
 
 class ESP32StartRequest(BaseModel):

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from fastapi import FastAPI, Request
@@ -7,6 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse
 
 from app.config import settings
+from app.services.llm_service import sanitize_error_message
 from app.db.database import init_db
 from app.api.esp32 import router as esp32_router
 from app.api.admin_settings import router as admin_settings_router, providers_router
@@ -20,6 +22,8 @@ from app.api.diagnostics import router as diagnostics_router
 from app.api.laptop_audio import router as audio_router
 from app.api.study import router as study_router
 from app.services.llm_service import llm_service
+from app.services.stt_service import stt_service
+from app.services.tts_service import tts_service
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -35,6 +39,7 @@ async def lifespan(app: FastAPI):
     # Initialize Voice System and enter WAKE_LISTENING state on startup
     from app.services.voice_service import voice_manager
     voice_manager.start_wake_listener()
+    tts_service.warmup()
 
     # Perform background connectivity check at startup
     async def run_startup_check():
@@ -42,7 +47,8 @@ async def lifespan(app: FastAPI):
             print("[Mizo 3.0] Verifying configured AI providers...")
             statuses = await llm_service.verify_all_providers()
             for s in statuses:
-                status_icon = "✓" if s["status"] in ("connected", "ready") else ("-" if s["status"] == "not_configured" else "⚠️" if s["status"] == "degraded" else "✗")
+                st = (s.get("status") or "").lower()
+                status_icon = "✓" if st in ("connected", "ready") else ("-" if st == "not_configured" else "⚠️" if st == "degraded" else "✗")
                 print(f"  [{status_icon}] Provider: {s['provider']:<8} | Status: {s['status']:<14} | Ready: {str(s.get('generation_ready', False)):<5} | Model: {s['model']}")
             print("[Mizo 3.0] Primary LLM: Groq (GPT OSS 120B)")
         except Exception as e:
@@ -52,6 +58,8 @@ async def lifespan(app: FastAPI):
 
     yield
     voice_manager.stop_wake_listener()
+    await llm_service.close_clients()
+    await stt_service.close_clients()
     print(f"[Mizo 3.0] Shutting down {settings.APP_NAME}...")
 
 
@@ -63,22 +71,30 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    # CORS configuration
+    # CORS configuration (restricted to explicit trusted origins)
+    raw_origins = getattr(settings, "CORS_ALLOWED_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000")
+    allowed_origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
+    if not allowed_origins:
+        allowed_origins = ["http://localhost:8000", "http://127.0.0.1:8000"]
+
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
+        allow_origins=allowed_origins,
+        allow_credentials=("*" not in allowed_origins),
         allow_methods=["*"],
         allow_headers=["*"],
     )
 
-    # Global Exception Handler
+    # Global Exception Handler (never leaks internal details to clients)
+    main_logger = logging.getLogger("mizo.main")
+
     @app.exception_handler(Exception)
     async def global_exception_handler(request: Request, exc: Exception):
-        print(f"[ERROR] Unhandled exception on {request.url}: {exc}")
+        safe_msg = sanitize_error_message(str(exc))
+        main_logger.error(f"Unhandled exception on {request.method} {request.url.path}: {safe_msg}", exc_info=True)
         return JSONResponse(
             status_code=500,
-            content={"error": "Internal server error", "detail": str(exc)}
+            content={"error": "Internal server error", "detail": "An internal error occurred while processing the request."}
         )
 
     # Health check

@@ -1,4 +1,5 @@
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+from app.services.security import verify_admin_access
 from typing import List, Dict, Any, Optional
 from app.db.database import (
     get_connection,
@@ -40,7 +41,11 @@ from app.db.models import (
     CandidateMemoryResponse,
 )
 
-router = APIRouter(prefix="/api/v1/students", tags=["Student Management"])
+router = APIRouter(
+    prefix="/api/v1/students",
+    tags=["Student Management"],
+    dependencies=[Depends(verify_admin_access)],
+)
 
 
 def _primary_student_or_503() -> Dict[str, Any]:
@@ -54,10 +59,12 @@ def _primary_student_or_503() -> Dict[str, Any]:
 async def list_students():
     """Retrieve all student profiles."""
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM students ORDER BY id ASC")
-    rows = cursor.fetchall()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM students ORDER BY id ASC")
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
     if not rows:
         return [_primary_student_or_503()]
     return [_parse_student_dict(dict(r)) for r in rows]

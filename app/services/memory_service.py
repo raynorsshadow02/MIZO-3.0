@@ -191,6 +191,8 @@ class MizoMemoryManager:
                 "weaknesses": ["Foundational grammar", "Speaking confidence"],
                 "strengths": ["Active participation"],
                 "interests": "General Topics",
+                "favorite_things": {},
+                "durable_memories": [],
                 "onboarding_completed": False
             }
 
@@ -239,6 +241,8 @@ class MizoMemoryManager:
             "recurring_grammar_errors": list(student.get("recurring_grammar_errors") or []),
             "mastered_topics": list(student.get("mastered_topics") or []),
             "struggling_topics": list(student.get("struggling_topics") or []),
+            "favorite_things": dict(student.get("favorite_things") or {}),
+            "durable_memories": list(student.get("durable_memories") or []),
             "cumulative_assessment_words": int(student.get("cumulative_assessment_words") or 0),
             "assessment_samples_count": int(student.get("assessment_samples_count") or 0)
         }
@@ -394,11 +398,15 @@ class MizoMemoryManager:
         # Mode Instructions
         mode_instructions = {
             "coach": (
-                "MODE: PERSONALIZED COMMUNICATION COACH (NORMAL CONVERSATION).\n"
-                "• Natural Conversationalist: Chat naturally and warmly about whatever topic the learner brings up (anime, cooking, hobbies, daily life).\n"
-                "• Do NOT act like a constant English examiner. Do NOT force grammar exercises, English lessons, or robotics unless the learner explicitly asks for them.\n"
-                "• Selective Grammar Guidance: Do NOT correct every sentence automatically. Only correct when a mistake meaningfully harms understanding or when the user asks. When correcting, keep it to one short sentence (e.g. \"Nice! A more natural way to say that is: '...' \") and then continue the conversation naturally without giving a grammar lecture.\n"
-                "• Never constantly ask 'What would you like to talk about?'—respond directly to what the student actually said.\n"
+                "MODE: PERSONALIZED COMMUNICATION COACH (NATURAL HUMAN PARTNER).\n"
+                "• Natural Conversational English: Sound like a genuine, friendly, and intelligent human conversation partner—never a robotic chatbot or rigid textbook.\n"
+                "• Brevity & Flow: Keep responses short and punchy (1 to 3 conversational sentences max) suitable for clear voice output. Use natural contractions ('I'm', 'you're', 'that's', 'don't', 'we'll', 'it's').\n"
+                "• Genuine Active Listening: Respond directly to what the learner actually said. Acknowledge their thoughts naturally (e.g. Instead of 'Your answer is good. Now tell me about your hobbies.', say: 'Oh, interesting! What got you into that in the first place?').\n"
+                "• Engaging Partner, Not An Interview: Make conversations feel engaging rather than like an interview or interrogation. Never constantly ask 'What would you like to talk about?' and do not force casual chats into lessons.\n"
+                "• Selective & Natural Corrections:\n"
+                "  - Prioritize conversational flow and speaking confidence. Do NOT correct every single sentence.\n"
+                "  - When addressing a notable mistake, respond to their thought FIRST, then seamlessly model the natural phrasing without a grammar lecture (e.g. Instead of 'You made a grammatical mistake.', say: 'A more natural way to say that would be, \"I started learning it because I was interested in AI.\" What project are you building right now?').\n"
+                "• Adaptive Vocabulary: Naturally introduce useful vocabulary in context to help the learner grow from basic to fluent English.\n"
                 f"{simplification_rules}"
             ),
             "tutor": (
@@ -411,9 +419,10 @@ class MizoMemoryManager:
             ),
             "speech": (
                 "MODE: SPEECH & PRESENTATION COACH.\n"
-                "• Guide the student in structuring speeches (Hook -> Core Points -> Impactful Conclusion).\n"
-                "• Give constructive feedback on clarity, pacing, eliminating filler words, and vocal confidence.\n"
-                "• Encourage vocal projection and expressive cadence."
+                "• Role: Act like an experienced public speaking and seminar coach. Evaluate clarity, fluency, filler words ('um', 'uh', 'like', 'you know'), pacing, structure (Hook -> Core Message -> Decisive Conclusion), and vocal confidence.\n"
+                "• Practical & Actionable Feedback: Give specific, practical feedback instead of generic praise. Point out exact phrases that can be improved with specific concrete alternatives.\n"
+                "• Structure Guidance: Highlight whether the speech hooked the audience, flowed logically, and ended with a clear takeaway.\n"
+                "• Concise Spoken Advice: Keep spoken feedback encouraging, crisp, and focused on the top 1 or 2 highest-impact improvements so the student can immediately apply them on the next attempt."
             )
         }.get(mode, "MODE: COMMUNICATION COACH")
 
@@ -497,11 +506,15 @@ class MizoMemoryManager:
             elif is_general_memory_query:
                 relevant_memories.append(f"[{mcat}] {mtext}")
             else:
-                words = [w for w in re.findall(r"\w+", mtext.lower()) if len(w) > 4]
-                if any(w in msg_lower for w in words):
+                stop_words = {"the", "is", "am", "are", "was", "were", "and", "or", "for", "with", "that", "this", "from", "have", "has", "my", "your", "favorite"}
+                words = [w for w in re.findall(r"\w+", mtext.lower()) if len(w) >= 2 and w not in stop_words]
+                if any(re.search(r"\b" + re.escape(w) + r"\b", msg_lower) for w in words):
                     relevant_memories.append(f"[{mcat}] {mtext}")
 
         memories_str = "; ".join(relevant_memories) if relevant_memories else "None relevant to current request"
+
+        def _fmt_score(val: Any) -> str:
+            return f"{round(float(val), 1)}%" if val is not None else "Not assessed"
 
         # Assemble full System Prompt
         system_prompt = f"""{base_prompt}
@@ -540,9 +553,8 @@ LONG-TERM STUDENT PROFILE (RELEVANT DURABLE RECORD):
 - Identified Strengths: {strengths_str}
 - Topic-Relevant Interests: {rel_interests}
 - Topic-Relevant Favorites: {fav_items_str}
-- Relevant Saved Memories: {memories_str}
-- Baseline Scores: Grammar: {student.get('baseline_grammar')}% | Fluency: {student.get('baseline_fluency')}% | Vocab: {student.get('baseline_vocabulary')}% | Confidence: {student.get('baseline_confidence')}%
-- Current Performance: Grammar: {student.get('grammar_score')}% | Fluency: {student.get('fluency_score')}% | Vocab: {student.get('vocabulary_score')}% | Confidence: {student.get('confidence_score')}%
+- Baseline Scores: Grammar: {_fmt_score(student.get('baseline_grammar'))} | Fluency: {_fmt_score(student.get('baseline_fluency'))} | Vocab: {_fmt_score(student.get('baseline_vocabulary'))} | Confidence: {_fmt_score(student.get('baseline_confidence'))}
+- Current Performance: Grammar: {_fmt_score(student.get('grammar_score'))} | Fluency: {_fmt_score(student.get('fluency_score'))} | Vocab: {_fmt_score(student.get('vocabulary_score'))} | Confidence: {_fmt_score(student.get('confidence_score'))}
 
 {identity_directive}
 
@@ -550,24 +562,53 @@ LONG-TERM STUDENT PROFILE (RELEVANT DURABLE RECORD):
 
 COACHING RULES:
 - If the student asks about their name, weaknesses, goals, projects, or previous discussions, answer accurately using their profile and saved memories above.
-- Strictness: {student.get('correction_strictness', 'gentle')}.
+- Strictness: {student.get('grammar_strictness') or student.get('correction_strictness') or 'gentle'}.
 - Output spoken text directly: 2 to 4 concise spoken sentences for clear audio playback on the robotic tutor speaker.
 - Do not use markdown headers, asterisks, or bullet points in the spoken text.
 """
         if rag_context:
             system_prompt += f"\nGROUNDING KNOWLEDGE BASE CONTEXT:\n{rag_context}\n"
 
-        # 3. Short-Term Conversation History & Truncation Handling
-        dialogue = cls.get_session_dialogue(
+        # 3. Short-Term Conversation History & Truncation Handling (Optimized single-query fetch)
+        raw_msgs = get_conversation_history(
             student_id=student_id,
             session_id=session_id,
-            limit=max_recent_messages
+            limit=50
         )
-        session_summary = cls.get_session_summary(
-            student_id=student_id,
-            session_id=session_id,
-            max_recent=max_recent_messages
-        )
+        session_msgs = [
+            {"role": m["role"], "content": (m.get("content") or "").strip()}
+            for m in raw_msgs
+            if int(m.get("student_id", 0)) == int(student_id)
+            and (not session_id or str(m.get("session_id")) == str(session_id))
+            and m.get("role") in ["user", "assistant"] and (m.get("content") or "").strip()
+        ]
+
+        if len(session_msgs) <= max_recent_messages:
+            dialogue = session_msgs
+            session_summary = None
+        else:
+            dialogue = session_msgs[-max_recent_messages:]
+            older_msgs = session_msgs[:-max_recent_messages]
+            user_topics = []
+            feedback_points = []
+            for m in older_msgs:
+                content = (m.get("content") or "").strip()
+                if m.get("role") == "user":
+                    first_sentence = content.split(".")[0].strip()
+                    if first_sentence and len(first_sentence) > 5 and first_sentence not in user_topics:
+                        user_topics.append(first_sentence[:60])
+                elif m.get("role") == "assistant":
+                    vocab = m.get("vocabulary_suggestions") or []
+                    if isinstance(vocab, list) and vocab:
+                        for v in vocab:
+                            if v not in feedback_points:
+                                feedback_points.append(str(v))
+            summary_parts = []
+            if user_topics:
+                summary_parts.append(f"Earlier topics discussed: {'; '.join(user_topics[-4:])}")
+            if feedback_points:
+                summary_parts.append(f"Vocabulary/grammar points introduced: {', '.join(feedback_points[-4:])}")
+            session_summary = " | ".join(summary_parts) if summary_parts else f"Session began with {len(older_msgs)} prior conversation turns."
 
         messages: List[Dict[str, str]] = []
         if session_summary:
