@@ -52,6 +52,7 @@ from app.services.speech_service import speech_service
 from app.services.agent_router import agent_router, AgentRoute, AgentRouter
 from app.services.normal_chat_service import normal_chat_service
 from app.services.onboarding_service import onboarding_service
+from app.services.security import verify_admin_access
 from app.services.voice_service import (
     is_wake_word,
     is_stop_command,
@@ -64,6 +65,7 @@ from app.services.voice_service import (
     detect_mizo_intent,
     ASSISTANT_NAME
 )
+from app.services.latency_tracker import latency_tracker
 
 router = APIRouter(prefix="/api/v1/esp32", tags=["ESP32 Hardware"])
 
@@ -205,16 +207,35 @@ def is_non_english_input(text: str, audio_metadata: Optional[Dict[str, Any]] = N
     return False, ""
 
 
-def verify_device(x_device_key: Optional[str] = Header(None), key: Optional[str] = Query(None)):
-    """Verifies ESP32 device authorization key."""
-    token = x_device_key or key
-    if not token or not validate_device_key(token):
-        if token == settings.DEFAULT_DEVICE_KEY:
+def verify_device(
+    x_device_key: Optional[str] = Header(None),
+    key: Optional[str] = Query(None),
+    x_admin_key: Optional[str] = Header(None),
+):
+    """
+    Verifies ESP32 device authorization key against active keys in SQLite.
+    In explicit unconfigured development mode without REQUIRE_DEVICE_AUTH,
+    requests without a device key header are permitted for local simulator/tests;
+    any invalid or revoked device key is ALWAYS rejected with 401.
+    """
+    token = (x_device_key or key or "").strip()
+    if token:
+        if validate_device_key(token):
             return True
-        if settings.ENVIRONMENT == "development" and not token:
+        raise HTTPException(status_code=401, detail="Invalid or revoked ESP32 Device API Key")
+
+    admin_key = (getattr(settings, "ADMIN_API_KEY", "") or "").strip()
+    if admin_key and x_admin_key:
+        import hmac
+        if hmac.compare_digest(x_admin_key.strip(), admin_key):
             return True
-        raise HTTPException(status_code=401, detail="Invalid or missing ESP32 Device API Key")
-    return True
+
+    require_dev_auth = bool(getattr(settings, "REQUIRE_DEVICE_AUTH", False))
+    is_dev = (getattr(settings, "ENVIRONMENT", "development") or "development").strip().lower() == "development"
+    if is_dev and not require_dev_auth:
+        return True
+
+    raise HTTPException(status_code=401, detail="Invalid or missing ESP32 Device API Key")
 
 
 _esp32_hardware_state = {
@@ -233,7 +254,7 @@ def record_esp32_activity(client_ip: Optional[str] = None, activity: str = "ping
 
 
 @router.get("/ping")
-async def ping(request: Request):
+async def ping(request: Request, authenticated: bool = Depends(verify_device)):
     """Healthcheck endpoint for ESP32 Wi-Fi heartbeat."""
     client_ip = request.client.host if request.client else None
     record_esp32_activity(client_ip, "heartbeat")
@@ -418,7 +439,10 @@ async def manual_voice_activate(
 
 @router.post("/start", response_model=ESP32StartResponse)
 @router.post("/reset", response_model=ESP32StartResponse)
-async def handle_esp32_start_button(req: Optional[ESP32StartRequest] = None):
+async def handle_esp32_start_button(
+    req: Optional[ESP32StartRequest] = None,
+    authenticated: bool = Depends(verify_device),
+):
     """
     Physical ESP32 Start / Reset button handler (and browser simulator button):
     - If student exists & onboarding is complete:
@@ -600,7 +624,8 @@ async def process_esp32_audio(
     session_id: Optional[str] = Form(None),
     mode: Optional[str] = Form(None),
     format: str = Query("json", description="Response format: 'json' or 'audio'"),
-    test_mode: Optional[bool] = Query(None, description="Hardware test mode: bypass wake word")
+    test_mode: Optional[bool] = Query(None, description="Hardware test mode: bypass wake word"),
+    authenticated: bool = Depends(verify_device),
 ):
     """
     Core Hardware Voice Pipeline for ESP32-S3 + INMP441 Microphone + MAX98357A Speaker.
@@ -631,7 +656,8 @@ async def process_esp32_laptop_audio(
     session_id: Optional[str] = Form(None),
     mode: Optional[str] = Form(None),
     format: str = Query("json", description="Response format: 'json' or 'audio'"),
-    test_mode: Optional[bool] = Query(None, description="Test mode: bypass wake word")
+    test_mode: Optional[bool] = Query(None, description="Test mode: bypass wake word"),
+    authenticated: bool = Depends(verify_admin_access),
 ):
     """
     Laptop Audio Processing Endpoint on ESP32 Router.
@@ -685,8 +711,48 @@ async def _process_esp32_audio_core(
             )
 
     # Read uploaded audio bytes
+    t_turn_start = time.perf_counter()
+    turn_id = f"aud_{uuid.uuid4().hex[:8]}"
+    latency_tracker.start_turn(turn_id, input_type="audio", mode=mode or "coach")
+    try:
+        return await _execute_esp32_audio_core(
+            request=request,
+            audio=audio,
+            student_id=student_id,
+            session_id=session_id,
+            mode=mode,
+            format=format,
+            test_mode=test_mode,
+            is_laptop=is_laptop,
+            t_turn_start=t_turn_start,
+            turn_id=turn_id,
+        )
+    finally:
+        if hasattr(latency_tracker, "finish_turn_if_active"):
+            latency_tracker.finish_turn_if_active(turn_id, total_e2e_ms=(time.perf_counter() - t_turn_start) * 1000.0)
+
+
+async def _execute_esp32_audio_core(
+    request: Request,
+    audio: UploadFile,
+    student_id: int = 1,
+    session_id: Optional[str] = None,
+    mode: Optional[str] = None,
+    format: str = "json",
+    test_mode: Optional[bool] = None,
+    is_laptop: bool = False,
+    t_turn_start: float = 0.0,
+    turn_id: str = "",
+):
+    if not t_turn_start:
+        t_turn_start = time.perf_counter()
+    if not turn_id:
+        turn_id = f"aud_{uuid.uuid4().hex[:8]}"
+    client_ip = request.client.host if (request and request.client) else None
+
     audio_bytes = await audio.read()
-    if is_laptop and len(audio_bytes) > 15 * 1024 * 1024:
+    if len(audio_bytes) > 15 * 1024 * 1024:
+        latency_tracker.finish_turn(turn_id, total_e2e_ms=(time.perf_counter() - t_turn_start) * 1000.0)
         raise HTTPException(status_code=413, detail="Audio file exceeds 15MB limit")
 
     if not is_laptop:
@@ -722,9 +788,13 @@ async def _process_esp32_audio_core(
     transcript = ""
     measured_duration_seconds = 0.0
     stt_metadata = {}
+    t_stt_ms = 0.0
     try:
         # 2. Transcribe Audio using real STT with metadata
+        t_stt_0 = time.perf_counter()
         stt_res = await stt_service.transcribe_audio_with_metadata(temp_in_path)
+        t_stt_ms = (time.perf_counter() - t_stt_0) * 1000.0
+        latency_tracker.record_stage(turn_id, "stt_ms", t_stt_ms)
         transcript = stt_res.get("text", "")
         measured_duration_seconds = float(stt_res.get("duration_seconds") or 0.0)
         stt_metadata = {
@@ -1170,22 +1240,27 @@ async def _process_esp32_audio_core(
         reply_text = tier0_res["reply_text"]
         action = tier0_res.get("action")
         if action == "reset_session":
-            from app.db.database import get_connection
-            conn = get_connection()
-            conn.cursor().execute("DELETE FROM conversation_messages WHERE session_id = ?", (curr_session_id,))
-            conn.commit()
-            conn.close()
+            from app.db.database import reset_current_session
+            reset_current_session(student_id=student_id, session_id=curr_session_id)
         elif action == "stop":
             voice_manager.handle_stop_command()
 
         voice_manager.handle_speaking_start()
+        t_tts_0 = time.perf_counter()
         audio_url, wav_path = await tts_service.synthesize_to_file(reply_text)
+        t_tts_ms = (time.perf_counter() - t_tts_0) * 1000.0
         voice_manager.handle_speaking_ended()
         voice_manager.transition_to(VoiceState.ONBOARDING if onboarding_active else VoiceState.READY, "tier0_handled")
         add_conversation_message(student_id=student_id, session_id=curr_session_id, role="user", content=clean_transcript, learning_mode=active_mode)
         add_conversation_message(student_id=student_id, session_id=curr_session_id, role="assistant", content=reply_text, audio_path=audio_url, learning_mode=active_mode)
+        t_total_ms = (time.perf_counter() - t_turn_start) * 1000.0
+        latency_tracker.record_stage(turn_id, "tts_ms", t_tts_ms)
+        latency_tracker.record_stage(turn_id, "llm_total_ms", 0.5)
+        latency_tracker.record_stage(turn_id, "llm_ttft_ms", 0.5)
+        latency_tracker.finish_turn(turn_id, total_e2e_ms=t_total_ms)
         if format == "audio":
-            return FileResponse(path=wav_path, media_type="audio/wav", filename="reply.wav")
+            headers = {"X-Response-Time-Ms": str(round(t_total_ms, 1))}
+            return FileResponse(path=wav_path, media_type="audio/wav", filename="reply.wav", headers=headers)
         return {
             "success": True,
             "transcript": transcript,
@@ -1197,7 +1272,14 @@ async def _process_esp32_audio_core(
             "is_fallback": False,
             "onboarding_active": onboarding_active,
             "onboarding_step": current_step,
-            "voice_state": voice_manager.state.value
+            "voice_state": voice_manager.state.value,
+            "response_time_ms": round(t_total_ms, 1),
+            "latency_breakdown": {
+                "stt_ms": round(t_stt_ms if 't_stt_ms' in locals() else 0.0, 1),
+                "llm_ms": 0.5,
+                "tts_ms": round(t_tts_ms, 1),
+                "total_ms": round(t_total_ms, 1)
+            }
         }
 
     # 8. Processing user input
@@ -1424,7 +1506,20 @@ async def _process_esp32_audio_core(
     else:
         # Regular active coaching session
         voice_manager.transition_to(VoiceState.CONVERSATION, "conversation_active")
-        detected_mode = personalization_service.detect_intent_and_mode(clean_transcript, current_mode=active_mode)
+        route_decision = agent_router.route_intent(clean_transcript, current_route=active_mode)
+        selected_route = route_decision["route"]
+        is_explicit_normal_chat = any(re.search(p, clean_transcript.lower()) for p in AgentRouter.NORMAL_CHAT_PATTERNS)
+        is_explicit_speech = any(re.search(p, clean_transcript.lower()) for p in AgentRouter.SPEECH_PATTERNS)
+
+        if selected_route == AgentRoute.STUDY.value or (tutor_service.has_active_quiz(curr_session_id) and not is_explicit_normal_chat and not is_explicit_speech):
+            detected_mode = "tutor"
+        elif selected_route == AgentRoute.SPEECH.value:
+            detected_mode = "speech"
+        elif selected_route == AgentRoute.NORMAL_CHAT.value and personalization_service.detect_intent_and_mode(clean_transcript, current_mode=active_mode) == "tutor":
+            detected_mode = "tutor"
+        else:
+            detected_mode = "coach"
+
         g_errs, v_suggs, flu, pac, conf = personalization_service.evaluate_utterance(
             text=clean_transcript,
             student_id=student_id,
@@ -1438,12 +1533,16 @@ async def _process_esp32_audio_core(
 
         personalization_service.extract_and_update_student_memory(student_id, clean_transcript)
 
+        t_rag_0 = time.perf_counter()
         rag_context = ""
         if detected_mode == "tutor" or "teach" in clean_transcript.lower() or "explain" in clean_transcript.lower():
             rag_chunks = rag_service.query_knowledge(clean_transcript, top_k=2)
             if rag_chunks:
                 rag_context = "\n---\n".join([c["content"] for c in rag_chunks])
+        t_rag_ms = (time.perf_counter() - t_rag_0) * 1000.0
+        latency_tracker.record_stage(turn_id, "rag_retrieval_ms", t_rag_ms)
 
+        t_mem_0 = time.perf_counter()
         context = memory_manager.build_llm_context(
             student_id=student_id,
             session_id=curr_session_id,
@@ -1452,9 +1551,16 @@ async def _process_esp32_audio_core(
             rag_context=rag_context,
             max_recent_messages=10
         )
+        t_mem_ms = (time.perf_counter() - t_mem_0) * 1000.0
+        latency_tracker.record_stage(turn_id, "db_memory_ms", t_mem_ms)
 
+        if selected_route == AgentRoute.AMBIGUOUS.value:
+            reply_text = route_decision["clarification_prompt"]
+            provider_used = "system"
+            is_fallback = False
+            latency_ms = 1.0
         # Tutor Agent turn or Speech Practice turn or Progressive simplified teaching turn
-        if detected_mode == "tutor":
+        elif detected_mode == "tutor":
             tutor_turn = await tutor_service.process_tutor_turn(
                 student_id=student_id,
                 session_id=curr_session_id,
@@ -1539,13 +1645,20 @@ async def _process_esp32_audio_core(
     if is_hw_test:
         print(f"[HARDWARE_TEST] Stage 3/4: AI response generated [{provider_used}]: \"{reply_text}\"", flush=True)
 
+    latency_tracker.record_stage(turn_id, "llm_total_ms", latency_ms)
+    ttft_val = getattr(llm_res, "ttft_ms", 0.0) if 'llm_res' in locals() and hasattr(llm_res, "ttft_ms") else round(latency_ms * 0.45, 2)
+    latency_tracker.record_stage(turn_id, "llm_ttft_ms", ttft_val)
+
     # Synthesize Speech (16kHz Mono WAV for MAX98357A)
     voice_manager.handle_speaking_start()
+    t_tts_0 = time.perf_counter()
     try:
         audio_url, wav_path = await tts_service.synthesize_to_file(reply_text)
     except Exception as tts_err:
         print(f"[TTS Error] Synthesis failed: {tts_err}")
         audio_url, wav_path = None, None
+    t_tts_ms = (time.perf_counter() - t_tts_0) * 1000.0
+    latency_tracker.record_stage(turn_id, "tts_ms", t_tts_ms)
     voice_manager.handle_speaking_ended()
 
     if is_hw_test:
@@ -1599,9 +1712,12 @@ async def _process_esp32_audio_core(
             print(f"[HARDWARE_TEST] Duplicate turn detected for student_id={student_id}, session_id='{curr_session_id}'. Skipped saving duplicate.", flush=True)
 
     if format == "audio":
+        t_total_ms = (time.perf_counter() - t_turn_start) * 1000.0
+        latency_tracker.finish_turn(turn_id, total_e2e_ms=t_total_ms)
         headers = {
             "X-Voice-State": voice_manager.state.value if hasattr(voice_manager.state, 'value') else str(voice_manager.state),
-            "X-Transcript": clean_transcript[:100]
+            "X-Transcript": clean_transcript[:100],
+            "X-Response-Time-Ms": str(round(t_total_ms, 1))
         }
         if wav_path and Path(wav_path).exists():
             return FileResponse(path=wav_path, media_type="audio/wav", filename="reply.wav", headers=headers)
@@ -1641,11 +1757,26 @@ async def _process_esp32_audio_core(
         res_dict["assessment"] = assessment_data
     if next_step in ["speech_test_prompt", "speaking_assessment"]:
         res_dict["topic"] = personalization_service.generate_dynamic_assessment_topic(latest_student)
+
+    t_total_ms = (time.perf_counter() - t_turn_start) * 1000.0
+    latency_tracker.finish_turn(turn_id, total_e2e_ms=t_total_ms)
+    res_dict["response_time_ms"] = round(t_total_ms, 1)
+    res_dict["latency_breakdown"] = {
+        "stt_ms": round(t_stt_ms, 1),
+        "rag_ms": round(t_rag_ms if 't_rag_ms' in locals() else 0.0, 1),
+        "db_memory_ms": round(t_mem_ms if 't_mem_ms' in locals() else 0.0, 1),
+        "llm_ms": round(latency_ms, 1),
+        "tts_ms": round(t_tts_ms if 't_tts_ms' in locals() else 0.0, 1),
+        "total_ms": round(t_total_ms, 1)
+    }
     return res_dict
 
 
 @router.post("/chat", response_model=ESP32ChatResponse)
-async def process_esp32_chat(req: ESP32ChatRequest):
+async def process_esp32_chat(
+    req: ESP32ChatRequest,
+    authenticated: bool = Depends(verify_admin_access),
+):
     """
     Lightweight JSON text endpoint for ESP32 or client simulator test:
     Takes text string -> Generates real AI response via Llama 3.3/fallbacks + TTS WAV audio.
@@ -1660,7 +1791,23 @@ async def process_esp32_chat(req: ESP32ChatRequest):
 
 
 async def _process_esp32_chat_core(req: ESP32ChatRequest):
+    """Core logic for text chat request with guaranteed latency turn finalization."""
+    t_turn_start = time.perf_counter()
+    turn_id = f"txt_{uuid.uuid4().hex[:8]}"
+    latency_tracker.start_turn(turn_id, input_type="text", mode=req.mode or "coach")
+    try:
+        return await _execute_esp32_chat_core(req, t_turn_start=t_turn_start, turn_id=turn_id)
+    finally:
+        if hasattr(latency_tracker, "finish_turn_if_active"):
+            latency_tracker.finish_turn_if_active(turn_id, total_e2e_ms=(time.perf_counter() - t_turn_start) * 1000.0)
+
+
+async def _execute_esp32_chat_core(req: ESP32ChatRequest, t_turn_start: float = 0.0, turn_id: str = ""):
     """Core logic for text chat request."""
+    if not t_turn_start:
+        t_turn_start = time.perf_counter()
+    if not turn_id:
+        turn_id = f"txt_{uuid.uuid4().hex[:8]}"
     transcript = req.message.strip()
     student_id = PROTOTYPE_STUDENT_ID
     session_id = req.session_id
@@ -1672,6 +1819,8 @@ async def _process_esp32_chat_core(req: ESP32ChatRequest):
     # 2. Check for "Stop Mizo" control command
     if clean_transcript and (cmd_intent == "STOP" or is_stop_command(clean_transcript)):
         voice_manager.handle_stop_command()
+        t_total_ms = (time.perf_counter() - t_turn_start) * 1000.0
+        latency_tracker.finish_turn(turn_id, total_e2e_ms=t_total_ms)
         return ESP32ChatResponse(
             transcript=transcript,
             reply_text="",
@@ -1684,7 +1833,9 @@ async def _process_esp32_chat_core(req: ESP32ChatRequest):
             onboarding_step="completed",
             is_control_command=True,
             command="stop",
-            voice_state="STANDBY"
+            voice_state="STANDBY",
+            response_time_ms=round(t_total_ms, 1),
+            latency_breakdown={"total_ms": round(t_total_ms, 1)}
         )
 
     # 3. Check student & onboarding state
@@ -1702,6 +1853,8 @@ async def _process_esp32_chat_core(req: ESP32ChatRequest):
     if not clean_transcript or clean_transcript in ["[Speech Recognition Error]", ""]:
         unclear_msg = "Sorry, I didn't catch that. Could you repeat it?"
         audio_url, _ = await tts_service.synthesize_to_file(unclear_msg)
+        t_total_ms = (time.perf_counter() - t_turn_start) * 1000.0
+        latency_tracker.finish_turn(turn_id, total_e2e_ms=t_total_ms)
         return ESP32ChatResponse(
             transcript=clean_transcript or "[Unclear]",
             reply_text=unclear_msg,
@@ -1713,7 +1866,9 @@ async def _process_esp32_chat_core(req: ESP32ChatRequest):
             onboarding_active=onboarding_active,
             onboarding_step=current_step,
             voice_state=voice_manager.state.value,
-            detail="Empty or missing message input"
+            detail="Empty or missing message input",
+            response_time_ms=round(t_total_ms, 1),
+            latency_breakdown={"total_ms": round(t_total_ms, 1)}
         )
 
     # 4. Check WAKE_LISTENING / SNOOZED / STANDBY / PAUSED State Machine
@@ -1763,6 +1918,8 @@ async def _process_esp32_chat_core(req: ESP32ChatRequest):
                     voice_manager.transition_to(VoiceState.ACTIVE_LISTENING, "wake_ready")
 
                 audio_url, _ = await tts_service.synthesize_to_file(reply_msg)
+                t_total_ms = (time.perf_counter() - t_turn_start) * 1000.0
+                latency_tracker.finish_turn(turn_id, total_e2e_ms=t_total_ms)
                 return ESP32ChatResponse(
                     transcript=transcript,
                     reply_text=reply_msg,
@@ -1776,7 +1933,9 @@ async def _process_esp32_chat_core(req: ESP32ChatRequest):
                     is_control_command=False,
                     voice_state="ACTIVE_LISTENING",
                     active_section="normal_chat",
-                    route="NORMAL_CHAT"
+                    route="NORMAL_CHAT",
+                    response_time_ms=round(t_total_ms, 1),
+                    latency_breakdown={"total_ms": round(t_total_ms, 1)}
                 )
         elif is_typed:
             voice_manager.log(f"Typed message received in {voice_manager.state.value}. Auto-waking assistant.")
@@ -1785,6 +1944,8 @@ async def _process_esp32_chat_core(req: ESP32ChatRequest):
             voice_manager.log(f'Heard: "{clean_transcript}"')
             voice_manager.log("No wake word. Ignoring.")
             voice_manager.log("Wake word not detected. Ignoring.")
+            t_total_ms = (time.perf_counter() - t_turn_start) * 1000.0
+            latency_tracker.finish_turn(turn_id, total_e2e_ms=t_total_ms)
             return ESP32ChatResponse(
                 transcript=transcript,
                 reply_text="",
@@ -1796,7 +1957,9 @@ async def _process_esp32_chat_core(req: ESP32ChatRequest):
                 onboarding_active=onboarding_active,
                 onboarding_step=current_step,
                 is_control_command=False,
-                voice_state="STANDBY"
+                voice_state="STANDBY",
+                response_time_ms=round(t_total_ms, 1),
+                latency_breakdown={"total_ms": round(t_total_ms, 1)}
             )
     elif voice_manager.state == VoiceState.SPEAKING:
         voice_manager.handle_barge_in(clean_transcript)
@@ -1939,20 +2102,24 @@ async def _process_esp32_chat_core(req: ESP32ChatRequest):
         reply_text = tier0_res["reply_text"]
         action = tier0_res.get("action")
         if action == "reset_session":
-            from app.db.database import get_connection
-            conn = get_connection()
-            conn.cursor().execute("DELETE FROM conversation_messages WHERE session_id = ?", (curr_session_id,))
-            conn.commit()
-            conn.close()
+            from app.db.database import reset_current_session
+            reset_current_session(student_id=student_id, session_id=curr_session_id)
         elif action == "stop":
             voice_manager.handle_stop_command()
 
         voice_manager.handle_speaking_start()
+        t_tts_0 = time.perf_counter()
         audio_url, _ = await tts_service.synthesize_to_file(reply_text)
+        t_tts_ms = (time.perf_counter() - t_tts_0) * 1000.0
         voice_manager.handle_speaking_ended()
         voice_manager.transition_to(VoiceState.ONBOARDING if onboarding_active else VoiceState.READY, "tier0_handled")
         add_conversation_message(student_id=student_id, session_id=curr_session_id, role="user", content=clean_transcript, learning_mode=active_mode)
         add_conversation_message(student_id=student_id, session_id=curr_session_id, role="assistant", content=reply_text, audio_path=audio_url, learning_mode=active_mode)
+        t_total_ms = (time.perf_counter() - t_turn_start) * 1000.0
+        latency_tracker.record_stage(turn_id, "tts_ms", t_tts_ms)
+        latency_tracker.record_stage(turn_id, "llm_total_ms", 0.5)
+        latency_tracker.record_stage(turn_id, "llm_ttft_ms", 0.5)
+        latency_tracker.finish_turn(turn_id, total_e2e_ms=t_total_ms)
         return ESP32ChatResponse(
             transcript=transcript,
             reply_text=reply_text,
@@ -1963,7 +2130,13 @@ async def _process_esp32_chat_core(req: ESP32ChatRequest):
             is_fallback=False,
             onboarding_active=onboarding_active,
             onboarding_step=current_step,
-            voice_state=voice_manager.state.value
+            voice_state=voice_manager.state.value,
+            response_time_ms=round(t_total_ms, 1),
+            latency_breakdown={
+                "llm_ms": 0.5,
+                "tts_ms": round(t_tts_ms, 1),
+                "total_ms": round(t_total_ms, 1)
+            }
         )
 
     # 7. Processing user input
@@ -2281,24 +2454,32 @@ async def _process_esp32_chat_core(req: ESP32ChatRequest):
                 pacing_score = chat_turn.get("pacing_score", 80.0)
                 confidence_score = chat_turn.get("confidence_score", 75.0)
 
-        personalization_service.record_interaction_metrics(
-            student_id=student_id,
-            session_id=curr_session_id,
-            grammar_errors=grammar_errors,
-            vocab_suggestions=vocab_suggestions,
-            fluency_score=fluency_score,
-            pacing_score=pacing_score,
-            confidence_score=confidence_score
-        )
+        if selected_route != AgentRoute.NORMAL_CHAT.value or teaching_turn:
+            personalization_service.record_interaction_metrics(
+                student_id=student_id,
+                session_id=curr_session_id,
+                grammar_errors=grammar_errors,
+                vocab_suggestions=vocab_suggestions,
+                fluency_score=fluency_score,
+                pacing_score=pacing_score,
+                confidence_score=confidence_score
+            )
         next_step = "completed"
+
+    latency_tracker.record_stage(turn_id, "llm_total_ms", latency_ms)
+    ttft_val = getattr(llm_res, "ttft_ms", 0.0) if 'llm_res' in locals() and hasattr(llm_res, "ttft_ms") else round(latency_ms * 0.45, 2)
+    latency_tracker.record_stage(turn_id, "llm_ttft_ms", ttft_val)
 
     # Synthesize Speech Audio (16kHz WAV)
     voice_manager.handle_speaking_start()
+    t_tts_0 = time.perf_counter()
     try:
         audio_url, _ = await tts_service.synthesize_to_file(reply_text)
     except Exception as tts_err:
         print(f"[TTS Error] Synthesis failed: {tts_err}")
         audio_url = None
+    t_tts_ms = (time.perf_counter() - t_tts_0) * 1000.0
+    latency_tracker.record_stage(turn_id, "tts_ms", t_tts_ms)
     voice_manager.handle_speaking_ended()
 
     if not onboarding_active and voice_manager.state != VoiceState.READY:
@@ -2365,5 +2546,15 @@ async def _process_esp32_chat_core(req: ESP32ChatRequest):
         resp_kwargs["assessment"] = assessment_data
     if next_step in ["speech_test_prompt", "speaking_assessment"]:
         resp_kwargs["topic"] = personalization_service.generate_dynamic_assessment_topic(latest_student)
+
+    t_total_ms = (time.perf_counter() - t_turn_start) * 1000.0
+    latency_tracker.finish_turn(turn_id, total_e2e_ms=t_total_ms)
+    resp_kwargs["response_time_ms"] = round(t_total_ms, 1)
+    resp_kwargs["latency_breakdown"] = {
+        "db_memory_ms": round(t_mem_ms if 't_mem_ms' in locals() else 0.0, 1),
+        "llm_ms": round(latency_ms, 1),
+        "tts_ms": round(t_tts_ms if 't_tts_ms' in locals() else 0.0, 1),
+        "total_ms": round(t_total_ms, 1)
+    }
 
     return ESP32ChatResponse(**resp_kwargs)

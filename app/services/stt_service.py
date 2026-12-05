@@ -1,11 +1,52 @@
 import os
 import io
 import wave
+import asyncio
 import httpx
 from pathlib import Path
 from typing import Optional
 from app.config import settings
 from app.db.database import get_db_settings
+
+# Persistent client for STT cloud API calls
+_stt_client: Optional[httpx.AsyncClient] = None
+_stt_client_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _get_stt_client() -> httpx.AsyncClient:
+    global _stt_client, _stt_client_loop
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+
+    if _stt_client is None or _stt_client.is_closed or _stt_client_loop != current_loop:
+        old_client = _stt_client
+        old_loop = _stt_client_loop
+        if old_client is not None and not old_client.is_closed and old_loop is not None and old_loop != current_loop:
+            try:
+                if old_loop.is_running():
+                    old_loop.call_soon_threadsafe(old_loop.create_task, old_client.aclose())
+            except Exception:
+                pass
+        _stt_client = httpx.AsyncClient(
+            limits=httpx.Limits(max_keepalive_connections=5, max_connections=10, keepalive_expiry=30.0),
+            timeout=25.0
+        )
+        _stt_client_loop = current_loop
+    return _stt_client
+
+
+async def close_stt_clients() -> None:
+    """Gracefully closes persistent STT HTTP clients."""
+    global _stt_client, _stt_client_loop
+    if _stt_client and not _stt_client.is_closed:
+        try:
+            await _stt_client.aclose()
+        except Exception:
+            pass
+    _stt_client = None
+    _stt_client_loop = None
 
 
 class STTService:
@@ -35,7 +76,10 @@ class STTService:
         Transcribe an audio file using Groq Whisper, OpenAI Whisper, or local model,
         preserving real audio duration, segment timestamps, language, and confidence metrics where available.
         """
-        target_lang = language or getattr(settings, "STT_LANGUAGE", "en") or "en"
+        raw_lang = language if language is not None else getattr(settings, "STT_LANGUAGE", "en")
+        target_lang: Optional[str] = (raw_lang or "").strip().lower()
+        if target_lang in ("", "auto"):
+            target_lang = None
 
         # Check if transcribe_audio_file has been mocked or overridden (e.g. in test suites)
         transcribe_fn = getattr(self, "transcribe_audio_file", None)
@@ -48,7 +92,7 @@ class STTService:
                 "duration_seconds": 0.0,
                 "segments": [],
                 "words": [],
-                "language": target_lang
+                "language": target_lang or "en"
             }
 
         db_conf = get_db_settings()
@@ -82,129 +126,135 @@ class STTService:
         # 1. Try Groq Whisper Cloud API with verbose_json
         if groq_api_key:
             try:
-                async with httpx.AsyncClient(timeout=25.0) as client:
-                    with open(file_path, "rb") as audio_file:
-                        files = {
-                            "file": (file_path.name, audio_file, mime_type)
-                        }
-                        data = {
-                            "model": settings.GROQ_WHISPER_MODEL or "whisper-large-v3",
-                            "temperature": 0.0,
-                            "response_format": "verbose_json",
-                            "language": target_lang
-                        }
-                        headers = {
-                            "Authorization": f"Bearer {groq_api_key}"
-                        }
-                        response = await client.post(
-                            "https://api.groq.com/openai/v1/audio/transcriptions",
-                            headers=headers,
-                            files=files,
-                            data=data
-                        )
-                        if response.status_code == 200:
-                            res_json = response.json()
-                            text = res_json.get("text", "").strip()
-                            duration = float(res_json.get("duration") or 0.0) or physical_duration
-                            segments = res_json.get("segments") or []
-                            words = res_json.get("words") or []
-                            detected_language = res_json.get("language") or target_lang
+                client = _get_stt_client()
+                with open(file_path, "rb") as audio_file:
+                    files = {
+                        "file": (file_path.name, audio_file, mime_type)
+                    }
+                    data = {
+                        "model": settings.GROQ_WHISPER_MODEL or "whisper-large-v3",
+                        "temperature": 0.0,
+                        "response_format": "verbose_json",
+                    }
+                    if target_lang:
+                        data["language"] = target_lang
+                    headers = {
+                        "Authorization": f"Bearer {groq_api_key}"
+                    }
+                    response = await client.post(
+                        "https://api.groq.com/openai/v1/audio/transcriptions",
+                        headers=headers,
+                        files=files,
+                        data=data
+                    )
+                    if response.status_code == 200:
+                        res_json = response.json()
+                        text = res_json.get("text", "").strip()
+                        duration = float(res_json.get("duration") or 0.0) or physical_duration
+                        segments = res_json.get("segments") or []
+                        words = res_json.get("words") or []
+                        detected_language = res_json.get("language") or target_lang or "en"
 
-                            avg_logprob = None
-                            no_speech_prob = None
-                            if segments:
-                                lps = [s.get("avg_logprob") for s in segments if s.get("avg_logprob") is not None]
-                                if lps:
-                                    avg_logprob = sum(lps) / len(lps)
-                                nsps = [s.get("no_speech_prob") for s in segments if s.get("no_speech_prob") is not None]
-                                if nsps:
-                                    no_speech_prob = max(nsps)
+                        avg_logprob = None
+                        no_speech_prob = None
+                        if segments:
+                            lps = [s.get("avg_logprob") for s in segments if s.get("avg_logprob") is not None]
+                            if lps:
+                                avg_logprob = sum(lps) / len(lps)
+                            nsps = [s.get("no_speech_prob") for s in segments if s.get("no_speech_prob") is not None]
+                            if nsps:
+                                no_speech_prob = max(nsps)
 
-                            return {
-                                "text": text,
-                                "duration_seconds": duration,
-                                "segments": segments,
-                                "words": words,
-                                "language": detected_language,
-                                "avg_logprob": avg_logprob,
-                                "no_speech_prob": no_speech_prob
-                            }
-                        else:
-                            print(f"[STT] Groq Whisper API error {response.status_code}: {response.text}")
+                        return {
+                            "text": text,
+                            "duration_seconds": duration,
+                            "segments": segments,
+                            "words": words,
+                            "language": detected_language,
+                            "avg_logprob": avg_logprob,
+                            "no_speech_prob": no_speech_prob
+                        }
+                    else:
+                        print(f"[STT] Groq Whisper API error {response.status_code}: {response.text}")
             except Exception as e:
                 print(f"[STT] Groq Whisper API request failed: {e}")
 
         # 2. Try OpenAI Whisper Cloud API with verbose_json
         if openai_api_key:
             try:
-                async with httpx.AsyncClient(timeout=25.0) as client:
-                    with open(file_path, "rb") as audio_file:
-                        files = {
-                            "file": (file_path.name, audio_file, mime_type)
-                        }
-                        data = {
-                            "model": settings.OPENAI_WHISPER_MODEL or "whisper-1",
-                            "response_format": "verbose_json",
-                            "language": target_lang
-                        }
-                        headers = {
-                            "Authorization": f"Bearer {openai_api_key}"
-                        }
-                        response = await client.post(
-                            "https://api.openai.com/v1/audio/transcriptions",
-                            headers=headers,
-                            files=files,
-                            data=data
-                        )
-                        if response.status_code == 200:
-                            res_json = response.json()
-                            text = res_json.get("text", "").strip()
-                            duration = float(res_json.get("duration") or 0.0) or physical_duration
-                            segments = res_json.get("segments") or []
-                            words = res_json.get("words") or []
-                            detected_language = res_json.get("language") or target_lang
+                client = _get_stt_client()
+                with open(file_path, "rb") as audio_file:
+                    files = {
+                        "file": (file_path.name, audio_file, mime_type)
+                    }
+                    data = {
+                        "model": settings.OPENAI_WHISPER_MODEL or "whisper-1",
+                        "response_format": "verbose_json",
+                    }
+                    if target_lang:
+                        data["language"] = target_lang
+                    headers = {
+                        "Authorization": f"Bearer {openai_api_key}"
+                    }
+                    response = await client.post(
+                        "https://api.openai.com/v1/audio/transcriptions",
+                        headers=headers,
+                        files=files,
+                        data=data
+                    )
+                    if response.status_code == 200:
+                        res_json = response.json()
+                        text = res_json.get("text", "").strip()
+                        duration = float(res_json.get("duration") or 0.0) or physical_duration
+                        segments = res_json.get("segments") or []
+                        words = res_json.get("words") or []
+                        detected_language = res_json.get("language") or target_lang or "en"
 
-                            avg_logprob = None
-                            no_speech_prob = None
-                            if segments:
-                                lps = [s.get("avg_logprob") for s in segments if s.get("avg_logprob") is not None]
-                                if lps:
-                                    avg_logprob = sum(lps) / len(lps)
-                                nsps = [s.get("no_speech_prob") for s in segments if s.get("no_speech_prob") is not None]
-                                if nsps:
-                                    no_speech_prob = max(nsps)
+                        avg_logprob = None
+                        no_speech_prob = None
+                        if segments:
+                            lps = [s.get("avg_logprob") for s in segments if s.get("avg_logprob") is not None]
+                            if lps:
+                                avg_logprob = sum(lps) / len(lps)
+                            nsps = [s.get("no_speech_prob") for s in segments if s.get("no_speech_prob") is not None]
+                            if nsps:
+                                no_speech_prob = max(nsps)
 
-                            return {
-                                "text": text,
-                                "duration_seconds": duration,
-                                "segments": segments,
-                                "words": words,
-                                "language": detected_language,
-                                "avg_logprob": avg_logprob,
-                                "no_speech_prob": no_speech_prob
-                            }
-                        else:
-                            print(f"[STT] OpenAI Whisper API error {response.status_code}: {response.text}")
+                        return {
+                            "text": text,
+                            "duration_seconds": duration,
+                            "segments": segments,
+                            "words": words,
+                            "language": detected_language,
+                            "avg_logprob": avg_logprob,
+                            "no_speech_prob": no_speech_prob
+                        }
+                    else:
+                        print(f"[STT] OpenAI Whisper API error {response.status_code}: {response.text}")
             except Exception as e:
                 print(f"[STT] OpenAI Whisper API request failed: {e}")
 
-        # 3. Try Local Faster-Whisper
+        # 3. Try Local Faster-Whisper (offloaded to worker thread to avoid blocking event loop)
         local_model = self._get_local_whisper()
         if local_model:
             try:
-                segments_iter, info = local_model.transcribe(str(file_path), beam_size=1, language=target_lang)
-                segments_list = []
-                for s in segments_iter:
-                    segments_list.append({
-                        "start": getattr(s, "start", 0.0),
-                        "end": getattr(s, "end", 0.0),
-                        "text": getattr(s, "text", ""),
-                        "avg_logprob": getattr(s, "avg_logprob", None),
-                        "no_speech_prob": getattr(s, "no_speech_prob", None)
-                    })
+                def _run_local():
+                    segments_iter, info = local_model.transcribe(str(file_path), beam_size=1, language=target_lang)
+                    seg_list = []
+                    for s in segments_iter:
+                        seg_list.append({
+                            "start": getattr(s, "start", 0.0),
+                            "end": getattr(s, "end", 0.0),
+                            "text": getattr(s, "text", ""),
+                            "avg_logprob": getattr(s, "avg_logprob", None),
+                            "no_speech_prob": getattr(s, "no_speech_prob", None)
+                        })
+                    return seg_list, info
+
+                segments_list, info = await asyncio.to_thread(_run_local)
                 text = " ".join([seg["text"] for seg in segments_list]).strip()
                 duration = getattr(info, "duration", physical_duration) or physical_duration
-                detected_lang = getattr(info, "language", target_lang) or target_lang
+                detected_lang = getattr(info, "language", None) or target_lang or "en"
                 return {
                     "text": text,
                     "duration_seconds": duration,
@@ -228,6 +278,11 @@ class STTService:
         """Transcribe an audio file and return plain text transcript string (backwards compatible)."""
         res = await self.transcribe_audio_with_metadata(file_path)
         return res.get("text", "")
+
+    @classmethod
+    async def close_clients(cls) -> None:
+        """Gracefully closes persistent STT clients."""
+        await close_stt_clients()
 
 
 stt_service = STTService()

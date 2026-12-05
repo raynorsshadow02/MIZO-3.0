@@ -83,17 +83,17 @@ class AgentRouter:
         r"\bexplain simply\b",
         r"\bgive (?:me )?(?:an? )?example\b",
         r"\bquiz me\b",
-        r"\brevise\b",
+        r"\brevise (?:this|that|it|(?:my |the )?(?:topic|chapter|unit|lesson|notes|syllabus))\b",
         r"\btest me\b",
         r"\bnext topic\b",
         r"\bmove to (?:the )?next topic\b",
-        r"\bselect\b",
+        r"\bselect (?:a |the |my )?(?:topic|subject|chapter|unit|lesson)\b",
         r"\bchoose topic\b",
         r"\bchoose subject\b",
         r"\bstudy section\b",
         r"\bacademic tutor\b",
         r"\bsubject tutor\b",
-        r"\bcontinue(?: from where you stopped)?\b",
+        r"\bcontinue (?:studying|lesson|the lesson|this topic|from where (?:you|we) stopped)\b",
         r"\bteach me more\b",
         r"\bcontinue lesson\b"
     ]
@@ -145,7 +145,7 @@ class AgentRouter:
         # Step 1: Check Genuine Ambiguity
         # If user only said "I want to practice" without specifying conversation, study, or speech:
         for p in cls.AMBIGUOUS_PATTERNS:
-            if re.search(p, norm, re.IGNORECASE) or norm in ["practice", "i want to practice", "let's practice", "can we practice"]:
+            if re.search(p, clean, re.IGNORECASE) or clean in ["practice", "i want to practice", "let s practice", "lets practice", "can we practice"]:
                 return {
                     "route": AgentRoute.AMBIGUOUS.value,
                     "confidence": 0.5,

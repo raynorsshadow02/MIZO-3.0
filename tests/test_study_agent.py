@@ -334,7 +334,9 @@ async def test_08_quiz_generation_and_source_grading(sample_study_subject):
 # ---------------------------------------------------------------------------
 def test_09_progress_updates_correctly(sample_study_subject):
     sub, unit, topic = sample_study_subject
-    test_student_id = 99  # Dedicated student ID for clean progress delta validation
+    from app.db.database import create_student
+    stu = create_student({"name": "Progress Test Student"})
+    test_student_id = stu["id"]  # Dedicated student ID for clean progress delta validation
 
     # Initial progress
     initial_prog = get_or_create_student_subject_progress(test_student_id, sub["id"])

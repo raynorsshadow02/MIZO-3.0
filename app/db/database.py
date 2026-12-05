@@ -2,6 +2,9 @@ import sqlite3
 import json
 import secrets
 import uuid
+import os
+import time
+import threading
 from datetime import datetime
 from typing import Dict, Any, List, Optional, Tuple
 from app.config import settings
@@ -12,8 +15,14 @@ PENDING_NAME_CHANGE_TTL_MINUTES = 15
 
 
 def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(settings.DATABASE_PATH), check_same_thread=False)
+    conn = sqlite3.connect(str(settings.DATABASE_PATH), check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA temp_store = MEMORY")
+    except Exception:
+        pass
     return conn
 
 
@@ -565,10 +574,11 @@ def init_db():
     # Seed default ESP32 Device Key if empty
     cursor.execute("SELECT COUNT(*) FROM device_keys")
     if cursor.fetchone()[0] == 0:
+        initial_dev_key = (settings.DEFAULT_DEVICE_KEY or "").strip() or f"mizo_{secrets.token_hex(16)}"
         cursor.execute("""
             INSERT INTO device_keys (device_name, api_key, is_active)
             VALUES (?, ?, 1)
-        """, ("ESP32-S3 Classroom Robot", settings.DEFAULT_DEVICE_KEY))
+        """, ("ESP32-S3 Classroom Robot", initial_dev_key))
         conn.commit()
 
     # Seed default Robotics syllabus if empty
@@ -638,6 +648,7 @@ def init_db():
                 conn.commit()
 
     conn.close()
+    _invalidate_db_settings_cache()
 
 
 # -------------------------------------------------------------------
@@ -673,6 +684,7 @@ def _apply_db_settings_to_runtime(current_db_settings: Dict[str, Any]):
         "ollama_model": "OLLAMA_MODEL",
         "tts_voice": "DEFAULT_TTS_VOICE",
         "tts_rate": "DEFAULT_TTS_RATE",
+        "tts_pitch": "DEFAULT_TTS_PITCH",
         "audio_mode": "AUDIO_MODE",
     }
 
@@ -682,23 +694,92 @@ def _apply_db_settings_to_runtime(current_db_settings: Dict[str, Any]):
         os.environ[env_key] = value_clean
         if hasattr(settings, env_key):
             setattr(settings, env_key, value_clean)
+    # Keep alias TTS properties synchronized
+    for alias_key, src_key in [("TTS_VOICE", "tts_voice"), ("TTS_RATE", "tts_rate"), ("TTS_PITCH", "tts_pitch")]:
+        val = current_db_settings.get(src_key)
+        if val is not None and hasattr(settings, alias_key):
+            setattr(settings, alias_key, str(val).strip().strip("'\""))
+
+
+# ---------------------------------------------------------------------------
+# In-process cache for system_settings — eliminates repeated SQLite connection
+# open/close operations during request handling while guaranteeing freshness.
+# Thread-safe, path-aware (pytest compatibility), mtime-verified, TTL-bounded.
+# ---------------------------------------------------------------------------
+_db_settings_cache: Optional[Dict[str, Any]] = None
+_db_settings_cache_valid: bool = False
+_db_settings_cache_path: Optional[str] = None
+_db_settings_cache_sig: Any = None
+_db_settings_cache_time: float = 0.0
+_db_settings_cache_gen: int = 0
+_db_settings_lock = threading.Lock()
+_DB_SETTINGS_CACHE_TTL = 3.0  # seconds max staleness bound
+
+
+def _get_db_file_signature(path_str: str) -> Tuple:
+    """Returns a nanosecond-precision signature covering both DB file and WAL journal."""
+    try:
+        sig = []
+        for p in [path_str, path_str + "-wal"]:
+            if os.path.exists(p):
+                st = os.stat(p)
+                sig.append((st.st_mtime_ns, st.st_size))
+            else:
+                sig.append((0, 0))
+        return tuple(sig)
+    except OSError:
+        return ((0, 0), (0, 0))
+
+
+def _invalidate_db_settings_cache() -> None:
+    """Explicitly invalidates the system_settings cache across all threads."""
+    global _db_settings_cache_valid, _db_settings_cache, _db_settings_cache_gen
+    with _db_settings_lock:
+        _db_settings_cache_valid = False
+        _db_settings_cache = None
+        _db_settings_cache_gen += 1
 
 
 def get_db_settings() -> Dict[str, Any]:
+    global _db_settings_cache, _db_settings_cache_valid, _db_settings_cache_path, _db_settings_cache_sig, _db_settings_cache_time
+
+    current_path = str(settings.DATABASE_PATH)
+    now = time.time()
+    current_sig = _get_db_file_signature(current_path)
+
+    with _db_settings_lock:
+        if (
+            _db_settings_cache_valid
+            and _db_settings_cache is not None
+            and _db_settings_cache_path == current_path
+            and _db_settings_cache_sig == current_sig
+            and (now - _db_settings_cache_time) < _DB_SETTINGS_CACHE_TTL
+        ):
+            return dict(_db_settings_cache)
+        read_gen = _db_settings_cache_gen
+
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM system_settings WHERE id = 1")
-    row = cursor.fetchone()
-    conn.close()
-    if row:
-        return dict(row)
-    return SystemSettings().model_dump()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM system_settings WHERE id = 1")
+        row = cursor.fetchone()
+    finally:
+        conn.close()
+
+    result = dict(row) if row else SystemSettings().model_dump()
+
+    with _db_settings_lock:
+        if _db_settings_cache_gen == read_gen:
+            _db_settings_cache = result
+            _db_settings_cache_valid = True
+            _db_settings_cache_path = current_path
+            _db_settings_cache_sig = current_sig
+            _db_settings_cache_time = time.time()
+
+    return dict(result)
 
 
 def update_db_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
-    conn = get_connection()
-    cursor = conn.cursor()
-
     valid_fields = [
         "active_provider", "groq_api_key", "openai_api_key", "qwen_api_key",
         "ollama_base_url", "groq_model", "openai_model", "qwen_model", "ollama_model",
@@ -722,17 +803,29 @@ def update_db_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
                 if not val_str:
                     continue
                 v = val_str
+            elif k == "ollama_base_url":
+                from app.services.security import validate_external_provider_url
+                v = validate_external_provider_url(str(v).strip().strip("'\""))
             elif isinstance(v, str):
                 v = v.strip().strip("'\"")
             set_clauses.append(f"{k} = ?")
             params.append(v)
 
-    if set_clauses:
-        query = f"UPDATE system_settings SET {', '.join(set_clauses)}, updated_at = CURRENT_TIMESTAMP WHERE id = 1"
-        cursor.execute(query, params)
-        conn.commit()
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        if set_clauses:
+            query = f"UPDATE system_settings SET {', '.join(set_clauses)}, updated_at = CURRENT_TIMESTAMP WHERE id = 1"
+            cursor.execute(query, params)
+            conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
-    conn.close()
+    # Invalidate the in-process cache so next read comes fresh from DB
+    _invalidate_db_settings_cache()
 
     # Dynamic reload: immediately update in-memory settings from authoritative DB
     current_settings = get_db_settings()
@@ -955,46 +1048,53 @@ def record_onboarding_baseline(
 ):
     """Finalizes student onboarding and establishes permanent baseline scores."""
     conn = get_connection()
-    cursor = conn.cursor()
-    s_list = strengths or ["Active voice participation"]
-    w_list = weaknesses or ["Grammar consistency"]
-    pron_val = round(pronunciation, 1) if pronunciation is not None else None
-    conf_val = round(confidence, 1) if confidence is not None else None
-    comm_val = round(communication, 1) if communication is not None else None
-    cursor.execute("""
-        UPDATE students
-        SET onboarding_completed = 1,
-            onboarding_step = 'completed',
-            speaking_assessment_completed = 1,
-            assessed_level = ?,
-            baseline_grammar = ?,
-            baseline_vocabulary = ?,
-            baseline_fluency = ?,
-            baseline_pronunciation = ?,
-            baseline_confidence = ?,
-            baseline_communication = ?,
-            grammar_score = ?,
-            vocabulary_score = ?,
-            fluency_score = ?,
-            pronunciation_score = ?,
-            confidence_score = ?,
-            communication_score = ?,
-            total_sessions = 1,
-            strengths = ?,
-            weaknesses = ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-    """, (
-        overall_level,
-        round(grammar, 1), round(vocab, 1), round(fluency, 1),
-        pron_val, conf_val, comm_val,
-        round(grammar, 1), round(vocab, 1), round(fluency, 1),
-        pron_val, conf_val, comm_val,
-        json.dumps(s_list), json.dumps(w_list),
-        student_id
-    ))
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        s_list = strengths or ["Active voice participation"]
+        w_list = weaknesses or ["Grammar consistency"]
+        pron_val = round(pronunciation, 1) if pronunciation is not None else None
+        conf_val = round(confidence, 1) if confidence is not None else None
+        comm_val = round(communication, 1) if communication is not None else None
+        cursor.execute("""
+            UPDATE students
+            SET onboarding_completed = 1,
+                onboarding_step = 'completed',
+                speaking_assessment_completed = 1,
+                assessed_level = ?,
+                overall_level = ?,
+                baseline_grammar = ?,
+                baseline_vocabulary = ?,
+                baseline_fluency = ?,
+                baseline_pronunciation = ?,
+                baseline_confidence = ?,
+                baseline_communication = ?,
+                grammar_score = ?,
+                vocabulary_score = ?,
+                fluency_score = ?,
+                pronunciation_score = ?,
+                confidence_score = ?,
+                communication_score = ?,
+                total_sessions = MAX(COALESCE(total_sessions, 0), 1),
+                strengths = ?,
+                weaknesses = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+        """, (
+            overall_level,
+            overall_level,
+            round(grammar, 1), round(vocab, 1), round(fluency, 1),
+            pron_val, conf_val, comm_val,
+            round(grammar, 1), round(vocab, 1), round(fluency, 1),
+            pron_val, conf_val, comm_val,
+            json.dumps(s_list), json.dumps(w_list),
+            student_id
+        ))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def save_assessment(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -1149,54 +1249,72 @@ def restart_onboarding(student_id: int) -> Dict[str, Any]:
     - Creates a new active session for the fresh onboarding run.
     """
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM students WHERE id = ?", (student_id,))
-    row = cursor.fetchone()
-    if row:
-        curr = dict(row)
-        ver = curr.get("profile_version", 1) or 1
-        cursor.execute("""
-            INSERT INTO profile_archives (
-                student_id, profile_version, name, education, learning_goals,
-                learning_topics, weaknesses, strengths, self_reported_level,
-                baseline_grammar, baseline_vocabulary, baseline_fluency,
-                baseline_pronunciation, baseline_confidence, baseline_communication,
-                snapshot_reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'restart_onboarding')
-        """, (
-            student_id, ver, curr.get("name"), curr.get("education"), curr.get("learning_goals"),
-            curr.get("learning_topics", ""), str(curr.get("weaknesses", "[]")), str(curr.get("strengths", "[]")),
-            curr.get("self_reported_level", "Not sure"), curr.get("baseline_grammar", 0.0),
-            curr.get("baseline_vocabulary", 0.0), curr.get("baseline_fluency", 0.0),
-            curr.get("baseline_pronunciation", 0.0), curr.get("baseline_confidence", 0.0),
-            curr.get("baseline_communication", 0.0)
-        ))
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM students WHERE id = ?", (student_id,))
+        row = cursor.fetchone()
+        if row:
+            curr = dict(row)
+            ver = curr.get("profile_version", 1) or 1
+            weaknesses_val = curr.get("weaknesses")
+            strengths_val = curr.get("strengths")
+            weaknesses_str = weaknesses_val if isinstance(weaknesses_val, str) else json.dumps(weaknesses_val or [])
+            strengths_str = strengths_val if isinstance(strengths_val, str) else json.dumps(strengths_val or [])
+            cursor.execute("""
+                INSERT INTO profile_archives (
+                    student_id, profile_version, name, education, learning_goals,
+                    learning_topics, weaknesses, strengths, self_reported_level,
+                    baseline_grammar, baseline_vocabulary, baseline_fluency,
+                    baseline_pronunciation, baseline_confidence, baseline_communication,
+                    snapshot_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'restart_onboarding')
+            """, (
+                student_id, ver, curr.get("name"), curr.get("education"), curr.get("learning_goals"),
+                curr.get("learning_topics") or "", weaknesses_str, strengths_str,
+                curr.get("self_reported_level") or "Not sure", curr.get("baseline_grammar") or 0.0,
+                curr.get("baseline_vocabulary") or 0.0, curr.get("baseline_fluency") or 0.0,
+                curr.get("baseline_pronunciation") or 0.0, curr.get("baseline_confidence") or 0.0,
+                curr.get("baseline_communication") or 0.0
+            ))
 
-        cursor.execute("""
-            UPDATE students
-            SET name = 'New Learner',
-                education = 'Student',
-                learning_goals = '',
-                learning_topics = '',
-                interests = '',
-                self_reported_level = 'Pending',
-                onboarding_completed = 0,
-                onboarding_step = 'ask_name',
-                speaking_assessment_completed = 0,
-                profile_version = profile_version + 1,
-                baseline_grammar = 0.0,
-                baseline_vocabulary = 0.0,
-                baseline_fluency = 0.0,
-                baseline_pronunciation = 0.0,
-                baseline_confidence = 0.0,
-                baseline_communication = 0.0,
-                strengths = '[]',
-                weaknesses = '[]',
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-        """, (student_id,))
-        conn.commit()
-    conn.close()
+            cursor.execute("""
+                UPDATE students
+                SET name = 'New Learner',
+                    education = 'Student',
+                    learning_goals = '',
+                    learning_topics = '',
+                    interests = '',
+                    self_reported_level = 'Pending',
+                    onboarding_completed = 0,
+                    onboarding_step = 'ask_name',
+                    speaking_assessment_completed = 0,
+                    assessment_deferred = 0,
+                    assessed_level = NULL,
+                    overall_level = NULL,
+                    profile_version = profile_version + 1,
+                    baseline_grammar = 0.0,
+                    baseline_vocabulary = 0.0,
+                    baseline_fluency = 0.0,
+                    baseline_pronunciation = 0.0,
+                    baseline_confidence = 0.0,
+                    baseline_communication = 0.0,
+                    grammar_score = 0.0,
+                    vocabulary_score = 0.0,
+                    fluency_score = 0.0,
+                    pronunciation_score = 0.0,
+                    confidence_score = 0.0,
+                    communication_score = 0.0,
+                    strengths = '[]',
+                    weaknesses = '[]',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+            """, (student_id,))
+            conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
     # Create fresh active session for the restarted onboarding
     create_session(student_id=student_id, mode="coach")
@@ -1207,40 +1325,50 @@ def restart_onboarding(student_id: int) -> Dict[str, Any]:
 def delete_learner_data(student_id: int) -> Dict[str, Any]:
     """
     Explicitly destructive action:
-    - Permanently deletes student profile, conversations, assessments, mistakes, sessions, and profile archives.
-    - Strictly preserves system_settings, .env, and device_keys.
-    - Re-creates a fresh default student at id=1 with onboarding_step='ask_name'.
+    - Permanently deletes student profile, conversations, assessments, mistakes, sessions,
+      profile archives, study documents, subject progress, and speech practice sessions.
+    - Strictly preserves system_settings, .env, device_keys, and other learners' data.
+    - Re-creates a fresh default student at the same id with onboarding_step='ask_name'.
     """
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM memories WHERE student_id = ?", (student_id,))
-    cursor.execute("DELETE FROM student_mistakes WHERE student_id = ?", (student_id,))
-    cursor.execute("DELETE FROM conversations WHERE student_id = ?", (student_id,))
-    cursor.execute("DELETE FROM assessments WHERE student_id = ?", (student_id,))
-    cursor.execute("DELETE FROM learning_sessions WHERE student_id = ?", (student_id,))
-    cursor.execute("DELETE FROM profile_archives WHERE student_id = ?", (student_id,))
-    cursor.execute("DELETE FROM students WHERE id = ?", (student_id,))
+    try:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM memories WHERE student_id = ?", (student_id,))
+        cursor.execute("DELETE FROM student_mistakes WHERE student_id = ?", (student_id,))
+        cursor.execute("DELETE FROM conversations WHERE student_id = ?", (student_id,))
+        cursor.execute("DELETE FROM assessments WHERE student_id = ?", (student_id,))
+        cursor.execute("DELETE FROM learning_sessions WHERE student_id = ?", (student_id,))
+        cursor.execute("DELETE FROM profile_archives WHERE student_id = ?", (student_id,))
+        cursor.execute("DELETE FROM student_subject_progress WHERE student_id = ?", (student_id,))
+        cursor.execute("DELETE FROM study_documents WHERE student_id = ?", (student_id,))
+        cursor.execute("DELETE FROM speech_practice_sessions WHERE student_id = ?", (student_id,))
+        cursor.execute("DELETE FROM students WHERE id = ?", (student_id,))
 
-
-    # Re-insert clean default student
-    cursor.execute("""
-        INSERT INTO students (
-            id, name, education, grade, native_language, target_level, self_reported_level,
-            interests, learning_goals, learning_topics, onboarding_completed, onboarding_step,
-            speaking_assessment_completed, profile_version,
-            baseline_grammar, baseline_vocabulary, baseline_fluency, baseline_pronunciation, baseline_confidence, baseline_communication,
-            grammar_score, vocabulary_score, fluency_score, pronunciation_score, confidence_score, communication_score, total_sessions,
-            strengths, weaknesses
-        ) VALUES (
-            ?, 'New Learner', 'Student', 'Grade 8', 'English', 'Intermediate', 'Pending',
-            '', '', '', 0, 'ask_name', 0, 1,
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0,
-            '[]', '[]'
-        )
-    """, (student_id,))
-    conn.commit()
-    conn.close()
+        # Re-insert clean default student
+        cursor.execute("""
+            INSERT INTO students (
+                id, name, education, grade, native_language, target_level, self_reported_level,
+                interests, learning_goals, learning_topics, onboarding_completed, onboarding_step,
+                speaking_assessment_completed, assessment_deferred, profile_version,
+                baseline_grammar, baseline_vocabulary, baseline_fluency, baseline_pronunciation, baseline_confidence, baseline_communication,
+                grammar_score, vocabulary_score, fluency_score, pronunciation_score, confidence_score, communication_score, total_sessions,
+                strengths, weaknesses, favorite_things, durable_memories,
+                current_teaching_difficulty, consecutive_successes, consecutive_struggles
+            ) VALUES (
+                ?, 'New Learner', 'Student', 'Grade 8', 'English', 'Intermediate', 'Pending',
+                '', '', '', 0, 'ask_name', 0, 0, 1,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0,
+                '[]', '[]', '{}', '[]',
+                1, 0, 0
+            )
+        """, (student_id,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
     create_session(student_id=student_id, mode="coach")
     return get_student(student_id) or {}
@@ -1286,8 +1414,10 @@ def update_student_historical_scores(
             new_g = min(100.0, max(10.0, (curr_g * 0.8) + (grammar_val * 0.2)))
             new_v = min(100.0, max(10.0, (curr_v * 0.8) + (vocab_val * 0.2)))
             new_f = min(100.0, max(10.0, (curr_f * 0.8) + (fluency_val * 0.2)))
-            new_p = min(100.0, max(10.0, ((curr_p or pronunciation_val) * 0.8) + (pronunciation_val * 0.2))) if pronunciation_val is not None else curr_p
-            new_c = min(100.0, max(10.0, ((curr_c or communication_val) * 0.8) + (communication_val * 0.2))) if communication_val is not None else curr_c
+            base_p = curr_p if curr_p is not None else pronunciation_val
+            base_c = curr_c if curr_c is not None else communication_val
+            new_p = min(100.0, max(10.0, (base_p * 0.8) + (pronunciation_val * 0.2))) if pronunciation_val is not None else curr_p
+            new_c = min(100.0, max(10.0, (base_c * 0.8) + (communication_val * 0.2))) if communication_val is not None else curr_c
 
         p_contrib = (new_p * 0.15) if new_p is not None else 0.0
         c_contrib = (new_c * 0.15) if new_c is not None else 0.0
@@ -1400,31 +1530,35 @@ def reset_current_session(student_id: int, session_id: Optional[str] = None) -> 
     Does NOT delete historical progress, learner profile, or completed assessments.
     """
     conn = get_connection()
-    cursor = conn.cursor()
-    if not session_id:
-        cursor.execute("SELECT session_id FROM learning_sessions WHERE student_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1", (student_id,))
-        row = cursor.fetchone()
-        if row:
-            session_id = row[0]
+    try:
+        cursor = conn.cursor()
+        if not session_id:
+            cursor.execute("SELECT session_id FROM learning_sessions WHERE student_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1", (student_id,))
+            row = cursor.fetchone()
+            if row:
+                session_id = row[0]
 
-    if session_id:
-        cursor.execute("""
-            UPDATE learning_sessions
-            SET session_grammar = 0.0,
-                session_fluency = 0.0,
-                session_vocabulary = 0.0,
-                session_pacing = 0.0,
-                session_confidence = 0.0,
-                session_pronunciation = 0.0,
-                session_communication = 0.0,
-                message_count = 0,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE session_id = ?
-        """, (session_id,))
-        cursor.execute("DELETE FROM conversations WHERE session_id = ?", (session_id,))
-        conn.commit()
-
-    conn.close()
+        if session_id:
+            cursor.execute("""
+                UPDATE learning_sessions
+                SET session_grammar = 0.0,
+                    session_fluency = 0.0,
+                    session_vocabulary = 0.0,
+                    session_pacing = 0.0,
+                    session_confidence = 0.0,
+                    session_pronunciation = 0.0,
+                    session_communication = 0.0,
+                    message_count = 0,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE session_id = ?
+            """, (session_id,))
+            cursor.execute("DELETE FROM conversations WHERE session_id = ?", (session_id,))
+            conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
     return get_active_session(student_id=student_id)
 
 
@@ -1440,21 +1574,27 @@ def create_session(student_id: int = PROTOTYPE_STUDENT_ID, mode: str = "coach", 
     if not get_student(target_student_id):
         return {}
     conn = get_connection()
-    cursor = conn.cursor()
+    try:
+        cursor = conn.cursor()
+        sess_id = session_id or f"ses_{uuid.uuid4().hex[:12]}"
+        cursor.execute("SELECT 1 FROM learning_sessions WHERE session_id = ?", (sess_id,))
+        already_exists = cursor.fetchone() is not None
+        if not already_exists:
+            cursor.execute("UPDATE students SET total_sessions = total_sessions + 1 WHERE id = ?", (target_student_id,))
 
-    # Increment student total_sessions count
-    cursor.execute("UPDATE students SET total_sessions = total_sessions + 1 WHERE id = ?", (target_student_id,))
-
-    sess_id = session_id or f"ses_{uuid.uuid4().hex[:12]}"
-    cursor.execute("""
-        INSERT INTO learning_sessions (
-            session_id, student_id, mode, status,
-            session_grammar, session_fluency, session_vocabulary, session_pacing, session_confidence, message_count
-        ) VALUES (?, ?, ?, 'active', 0.0, 0.0, 0.0, 0.0, 0.0, 0)
-        ON CONFLICT(session_id) DO UPDATE SET mode = excluded.mode, status = 'active'
-    """, (sess_id, target_student_id, mode))
-    conn.commit()
-    conn.close()
+        cursor.execute("""
+            INSERT INTO learning_sessions (
+                session_id, student_id, mode, status,
+                session_grammar, session_fluency, session_vocabulary, session_pacing, session_confidence, message_count
+            ) VALUES (?, ?, ?, 'active', 0.0, 0.0, 0.0, 0.0, 0.0, 0)
+            ON CONFLICT(session_id) DO UPDATE SET mode = excluded.mode, status = 'active'
+        """, (sess_id, target_student_id, mode))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
     return get_session_by_id(sess_id)  # type: ignore
 
 
@@ -1464,14 +1604,16 @@ def get_active_session(student_id: Optional[int] = None, default_mode: str = "co
     if not get_student(target_id):
         return {}
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT * FROM learning_sessions
-        WHERE student_id = ? AND status = 'active'
-        ORDER BY created_at DESC LIMIT 1
-    """, (target_id,))
-    row = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT * FROM learning_sessions
+            WHERE student_id = ? AND status = 'active'
+            ORDER BY created_at DESC, id DESC LIMIT 1
+        """, (target_id,))
+        row = cursor.fetchone()
+    finally:
+        conn.close()
     if row:
         return _format_session_dict(dict(row))
     return create_session(student_id=target_id, mode=default_mode)
@@ -1491,37 +1633,35 @@ def delete_chat(session_id: str, student_id: Optional[int] = None) -> Dict[str, 
     Ensures that if the deleted session was the active session, a fresh session is activated.
     """
     conn = get_connection()
-    cursor = conn.cursor()
+    try:
+        cursor = conn.cursor()
+        # Find the session to verify ownership
+        cursor.execute("SELECT * FROM learning_sessions WHERE session_id = ?", (session_id,))
+        session_row = cursor.fetchone()
+        if not session_row:
+            return {"success": False, "message": "Session not found", "deleted_session_id": session_id}
 
-    # Find the session to verify ownership
-    cursor.execute("SELECT * FROM learning_sessions WHERE session_id = ?", (session_id,))
-    session_row = cursor.fetchone()
-    if not session_row:
+        session_dict = dict(session_row)
+        target_student_id = session_dict["student_id"]
+        if student_id is not None and int(target_student_id) != int(student_id):
+            return {"success": False, "message": "Session does not belong to specified student", "deleted_session_id": session_id, "deleted_messages": 0}
+
+        was_active = session_dict["status"] == "active"
+        mode_val = session_dict.get("mode") or "coach"
+
+        cursor.execute("SELECT COUNT(*) FROM conversations WHERE session_id = ?", (session_id,))
+        msg_count_row = cursor.fetchone()
+        deleted_msg_count = msg_count_row[0] if msg_count_row else 0
+
+        cursor.execute("DELETE FROM conversations WHERE session_id = ?", (session_id,))
+        cursor.execute("DELETE FROM student_mistakes WHERE session_id = ?", (session_id,))
+        cursor.execute("DELETE FROM learning_sessions WHERE session_id = ?", (session_id,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
         conn.close()
-        return {"success": False, "message": "Session not found", "deleted_session_id": session_id}
-
-    session_dict = dict(session_row)
-    target_student_id = session_dict["student_id"]
-    if student_id is not None and int(target_student_id) != int(student_id):
-        conn.close()
-        return {"success": False, "message": "Session does not belong to specified student", "deleted_session_id": session_id, "deleted_messages": 0}
-
-    was_active = session_dict["status"] == "active"
-    mode_val = session_dict.get("mode") or "coach"
-
-    # Count deleted messages
-    cursor.execute("SELECT COUNT(*) FROM conversations WHERE session_id = ?", (session_id,))
-    msg_count_row = cursor.fetchone()
-    deleted_msg_count = msg_count_row[0] if msg_count_row else 0
-
-    # Delete conversation messages for this chat
-    cursor.execute("DELETE FROM conversations WHERE session_id = ?", (session_id,))
-    # Delete session mistakes
-    cursor.execute("DELETE FROM student_mistakes WHERE session_id = ?", (session_id,))
-    # Delete the learning session
-    cursor.execute("DELETE FROM learning_sessions WHERE session_id = ?", (session_id,))
-    conn.commit()
-    conn.close()
 
     try:
         from app.services.tutor_service import SubjectTutorService
@@ -1794,28 +1934,33 @@ def get_session_context(session_id: str) -> Dict[str, Any]:
 
 def update_session_context(session_id: str, updates: Dict[str, Any]) -> Dict[str, Any]:
     conn = get_connection()
-    cursor = conn.cursor()
-    valid_fields = [
-        "current_topic", "current_subtopic", "current_entities",
-        "last_user_intent", "last_mizo_question", "last_user_correction", "conversation_goal",
-        "current_subject_id", "current_unit_id", "current_topic_id", "current_subject", "current_unit"
-    ]
-    clauses = []
-    params = []
-    for k, v in updates.items():
-        if k in valid_fields and v is not None:
-            if k == "current_entities":
-                if isinstance(v, list):
-                    v = json.dumps(v)
-                elif isinstance(v, str) and not v.startswith("["):
-                    v = json.dumps([x.strip() for x in v.split(",") if x.strip()])
-            clauses.append(f"{k} = ?")
-            params.append(v)
-    if clauses:
-        params.append(session_id)
-        cursor.execute(f"UPDATE learning_sessions SET {', '.join(clauses)}, updated_at = CURRENT_TIMESTAMP WHERE session_id = ?", params)
-        conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        valid_fields = [
+            "current_topic", "current_subtopic", "current_entities",
+            "last_user_intent", "last_mizo_question", "last_user_correction", "conversation_goal",
+            "current_subject_id", "current_unit_id", "current_topic_id", "current_subject", "current_unit"
+        ]
+        clauses = []
+        params = []
+        for k, v in updates.items():
+            if k in valid_fields and v is not None:
+                if k == "current_entities":
+                    if isinstance(v, list):
+                        v = json.dumps(v)
+                    elif isinstance(v, str) and not v.startswith("["):
+                        v = json.dumps([x.strip() for x in v.split(",") if x.strip()])
+                clauses.append(f"{k} = ?")
+                params.append(v)
+        if clauses:
+            params.append(session_id)
+            cursor.execute(f"UPDATE learning_sessions SET {', '.join(clauses)}, updated_at = CURRENT_TIMESTAMP WHERE session_id = ?", params)
+            conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
     return get_session_by_id(session_id) or {}
 
 
@@ -1950,35 +2095,40 @@ def add_conversation_message(
     latency_ms: float = 0.0
 ) -> int:
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        INSERT INTO conversations (
-            student_id, session_id, role, content, audio_path,
-            grammar_errors, vocabulary_suggestions, fluency_score, pacing_score, confidence_score,
-            learning_mode, onboarding_state, intent, provider_used, is_fallback, latency_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        student_id,
-        session_id,
-        role,
-        content,
-        audio_path,
-        json.dumps(grammar_errors or []),
-        json.dumps(vocabulary_suggestions or []),
-        fluency_score,
-        pacing_score,
-        confidence_score,
-        learning_mode,
-        onboarding_state,
-        intent,
-        provider_used,
-        1 if is_fallback else 0,
-        latency_ms
-    ))
-    msg_id = cursor.lastrowid
-    conn.commit()
-    conn.close()
-    return msg_id
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO conversations (
+                student_id, session_id, role, content, audio_path,
+                grammar_errors, vocabulary_suggestions, fluency_score, pacing_score, confidence_score,
+                learning_mode, onboarding_state, intent, provider_used, is_fallback, latency_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            student_id,
+            session_id,
+            role,
+            content,
+            audio_path,
+            json.dumps(grammar_errors or []),
+            json.dumps(vocabulary_suggestions or []),
+            fluency_score,
+            pacing_score,
+            confidence_score,
+            learning_mode,
+            onboarding_state,
+            intent,
+            provider_used,
+            1 if is_fallback else 0,
+            latency_ms
+        ))
+        msg_id = cursor.lastrowid
+        conn.commit()
+        return msg_id
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def handle_device_start_or_reset(student_id: int = 1) -> Dict[str, Any]:
@@ -2193,20 +2343,25 @@ def delete_device(device_id: int):
 
 def create_subject(name: str, description: str = "") -> int:
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        INSERT INTO subjects (name, description)
-        VALUES (?, ?)
-        ON CONFLICT(name) DO UPDATE SET description = excluded.description
-    """, (name.strip(), description.strip()))
-    sub_id = cursor.lastrowid
-    if not sub_id:
-        cursor.execute("SELECT id FROM subjects WHERE name = ?", (name.strip(),))
-        row = cursor.fetchone()
-        sub_id = row["id"] if row else None
-    conn.commit()
-    conn.close()
-    return sub_id
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO subjects (name, description)
+            VALUES (?, ?)
+            ON CONFLICT(name) DO UPDATE SET description = excluded.description
+        """, (name.strip(), description.strip()))
+        sub_id = cursor.lastrowid
+        if not sub_id:
+            cursor.execute("SELECT id FROM subjects WHERE name = ?", (name.strip(),))
+            row = cursor.fetchone()
+            sub_id = row["id"] if row else None
+        conn.commit()
+        return sub_id
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def get_subject(subject_id: int) -> Optional[Dict[str, Any]]:
@@ -2240,34 +2395,59 @@ def list_all_subjects() -> List[Dict[str, Any]]:
 
 def delete_subject(subject_id: int) -> bool:
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM subjects WHERE id = ?", (subject_id,))
-    deleted = cursor.rowcount > 0
-    conn.commit()
-    conn.close()
-    return deleted
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE learning_sessions
+            SET current_subject_id = NULL, current_unit_id = NULL, current_topic_id = NULL,
+                current_subject = '', current_unit = ''
+            WHERE current_subject_id = ?
+        """, (subject_id,))
+        cursor.execute("DELETE FROM study_documents WHERE subject_id = ?", (subject_id,))
+        cursor.execute("DELETE FROM student_subject_progress WHERE subject_id = ?", (subject_id,))
+        cursor.execute(
+            "DELETE FROM syllabus_topics WHERE unit_id IN (SELECT id FROM syllabus_units WHERE subject_id = ?)",
+            (subject_id,)
+        )
+        cursor.execute("DELETE FROM syllabus_units WHERE subject_id = ?", (subject_id,))
+        cursor.execute("DELETE FROM subjects WHERE id = ?", (subject_id,))
+        deleted = cursor.rowcount > 0
+        conn.commit()
+        return deleted
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def add_syllabus_unit(subject_id: int, title: str, unit_number: int = 1, description: str = "") -> int:
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        INSERT INTO syllabus_units (subject_id, unit_number, title, description)
-        VALUES (?, ?, ?, ?)
-    """, (subject_id, unit_number, title.strip(), description.strip()))
-    unit_id = cursor.lastrowid
-    conn.commit()
-    conn.close()
-    return unit_id
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO syllabus_units (subject_id, unit_number, title, description)
+            VALUES (?, ?, ?, ?)
+        """, (subject_id, unit_number, title.strip(), description.strip()))
+        unit_id = cursor.lastrowid
+        conn.commit()
+        return unit_id
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def get_syllabus_units(subject_id: int) -> List[Dict[str, Any]]:
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM syllabus_units WHERE subject_id = ? ORDER BY unit_number ASC, id ASC", (subject_id,))
-    rows = cursor.fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM syllabus_units WHERE subject_id = ? ORDER BY unit_number ASC, id ASC", (subject_id,))
+        rows = cursor.fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
 
 
 def add_syllabus_topic(
@@ -2284,30 +2464,35 @@ def add_syllabus_topic(
     source_document_id: Optional[int] = None
 ) -> int:
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        INSERT INTO syllabus_topics (
-            unit_id, topic_name, summary, content, simple_explanation,
-            examples, key_terms, sample_questions, order_index, subtopics, source_document_id
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        unit_id,
-        topic_name.strip(),
-        summary.strip(),
-        content.strip(),
-        simple_explanation.strip(),
-        json.dumps(examples or []),
-        json.dumps(key_terms or []),
-        json.dumps(sample_questions or []),
-        order_index,
-        json.dumps(subtopics or []),
-        source_document_id
-    ))
-    topic_id = cursor.lastrowid
-    conn.commit()
-    conn.close()
-    return topic_id
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO syllabus_topics (
+                unit_id, topic_name, summary, content, simple_explanation,
+                examples, key_terms, sample_questions, order_index, subtopics, source_document_id
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            unit_id,
+            topic_name.strip(),
+            summary.strip(),
+            content.strip(),
+            simple_explanation.strip(),
+            json.dumps(examples or []),
+            json.dumps(key_terms or []),
+            json.dumps(sample_questions or []),
+            order_index,
+            json.dumps(subtopics or []),
+            source_document_id
+        ))
+        topic_id = cursor.lastrowid
+        conn.commit()
+        return topic_id
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def _parse_topic_row(row: sqlite3.Row) -> Dict[str, Any]:
@@ -2385,21 +2570,26 @@ def get_entire_subject_hierarchy(subject_id: int) -> Optional[Dict[str, Any]]:
 
 def get_or_create_student_subject_progress(student_id: int, subject_id: int) -> Dict[str, Any]:
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT * FROM student_subject_progress WHERE student_id = ? AND subject_id = ?
-    """, (student_id, subject_id))
-    row = cursor.fetchone()
-    if not row:
+    try:
+        cursor = conn.cursor()
         cursor.execute("""
-            INSERT INTO student_subject_progress (
-                student_id, subject_id, completed_topics, weak_topics, revision_topics, questions_asked
-            ) VALUES (?, ?, '[]', '[]', '[]', 0)
+            SELECT * FROM student_subject_progress WHERE student_id = ? AND subject_id = ?
         """, (student_id, subject_id))
-        conn.commit()
-        cursor.execute("SELECT * FROM student_subject_progress WHERE id = ?", (cursor.lastrowid,))
         row = cursor.fetchone()
-    conn.close()
+        if not row:
+            cursor.execute("""
+                INSERT INTO student_subject_progress (
+                    student_id, subject_id, completed_topics, weak_topics, revision_topics, questions_asked
+                ) VALUES (?, ?, '[]', '[]', '[]', 0)
+            """, (student_id, subject_id))
+            conn.commit()
+            cursor.execute("SELECT * FROM student_subject_progress WHERE id = ?", (cursor.lastrowid,))
+            row = cursor.fetchone()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
     d = dict(row)
     for f in ["completed_topics", "weak_topics", "revision_topics"]:
         if isinstance(d.get(f), str):
@@ -2413,10 +2603,12 @@ def get_or_create_student_subject_progress(student_id: int, subject_id: int) -> 
     # Calculate real mastery score dynamically from actual completed topics
     all_topics = get_all_topics_for_subject(subject_id)
     total_topics = len(all_topics)
+    valid_topic_names = {t["topic_name"] for t in all_topics if t.get("topic_name")}
     completed_topics = d.get("completed_topics") or []
-    d["mastery_score"] = int((len(completed_topics) / total_topics) * 100) if total_topics > 0 else 0
+    matched_completed = [t for t in completed_topics if t in valid_topic_names] if valid_topic_names else completed_topics
+    d["mastery_score"] = min(100, int((len(matched_completed) / total_topics) * 100)) if total_topics > 0 else 0
     d["total_topics"] = total_topics
-    d["completed_count"] = len(completed_topics)
+    d["completed_count"] = len(matched_completed)
     return d
 
 
@@ -2433,24 +2625,36 @@ def mark_topic_completed(student_id: int, subject_id: int, topic_name_or_id: Any
 
 
 def update_student_subject_progress(student_id: int, subject_id: int, updates: Dict[str, Any]) -> Dict[str, Any]:
+    valid_fields = {
+        "current_unit_id", "current_topic_id", "completed_topics",
+        "weak_topics", "revision_topics", "questions_asked"
+    }
     conn = get_connection()
-    cursor = conn.cursor()
-    set_clauses = []
-    vals = []
-    for k, v in updates.items():
-        if k in ["completed_topics", "weak_topics", "revision_topics"] and not isinstance(v, str):
-            v = json.dumps(v)
-        set_clauses.append(f"{k} = ?")
-        vals.append(v)
-    set_clauses.append("updated_at = CURRENT_TIMESTAMP")
-    vals.extend([student_id, subject_id])
-    cursor.execute(f"""
-        UPDATE student_subject_progress
-        SET {', '.join(set_clauses)}
-        WHERE student_id = ? AND subject_id = ?
-    """, vals)
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        set_clauses = []
+        vals = []
+        for k, v in updates.items():
+            if k not in valid_fields:
+                raise ValueError(f"Invalid student_subject_progress column: {k}")
+            if k in ["completed_topics", "weak_topics", "revision_topics"] and not isinstance(v, str):
+                v = json.dumps(v)
+            set_clauses.append(f"{k} = ?")
+            vals.append(v)
+        if set_clauses:
+            set_clauses.append("updated_at = CURRENT_TIMESTAMP")
+            vals.extend([student_id, subject_id])
+            cursor.execute(f"""
+                UPDATE student_subject_progress
+                SET {', '.join(set_clauses)}
+                WHERE student_id = ? AND subject_id = ?
+            """, vals)
+            conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
     return get_or_create_student_subject_progress(student_id, subject_id)
 
 
@@ -2497,10 +2701,19 @@ def load_complete_syllabus(subject_data: Dict[str, Any]) -> int:
     
     # Clean previous units and topics for this subject on reload
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM syllabus_units WHERE subject_id = ?", (sub_id,))
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "DELETE FROM syllabus_topics WHERE unit_id IN (SELECT id FROM syllabus_units WHERE subject_id = ?)",
+            (sub_id,)
+        )
+        cursor.execute("DELETE FROM syllabus_units WHERE subject_id = ?", (sub_id,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
     for u in subject_data.get("units", []):
         unit_num = u.get("unit_number", 1)
@@ -2564,94 +2777,116 @@ def create_or_get_speech_session(student_id: int, session_id: Optional[str] = No
         session_id = f"speech_{student_id}_{uuid.uuid4().hex[:8]}"
 
     conn = get_connection()
-    cursor = conn.cursor()
-    if not force_new:
-        cursor.execute("""
-            SELECT * FROM speech_practice_sessions
-            WHERE student_id = ? AND session_id = ?
-            ORDER BY created_at DESC LIMIT 1
-        """, (student_id, session_id))
-        row = cursor.fetchone()
-        if row:
-            conn.close()
-            return _parse_speech_row(row)
+    try:
+        cursor = conn.cursor()
+        if not force_new:
+            cursor.execute("""
+                SELECT * FROM speech_practice_sessions
+                WHERE student_id = ? AND session_id = ? AND state != 'COMPLETED'
+                ORDER BY created_at DESC, id DESC LIMIT 1
+            """, (student_id, session_id))
+            row = cursor.fetchone()
+            if row:
+                return _parse_speech_row(row)
 
-    cursor.execute("""
-        INSERT INTO speech_practice_sessions (
-            student_id, session_id, topic, time_limit_seconds, required_points, state
-        ) VALUES (?, ?, '', 180, '[]', 'SETUP')
-    """, (student_id, session_id))
-    new_id = cursor.lastrowid
-    conn.commit()
-    cursor.execute("SELECT * FROM speech_practice_sessions WHERE id = ?", (new_id,))
-    row = cursor.fetchone()
-    conn.close()
-    return _parse_speech_row(row)
+        cursor.execute("""
+            INSERT INTO speech_practice_sessions (
+                student_id, session_id, topic, time_limit_seconds, required_points, state
+            ) VALUES (?, ?, '', 180, '[]', 'SETUP')
+        """, (student_id, session_id))
+        new_id = cursor.lastrowid
+        conn.commit()
+        cursor.execute("SELECT * FROM speech_practice_sessions WHERE id = ?", (new_id,))
+        row = cursor.fetchone()
+        return _parse_speech_row(row)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def get_speech_session_by_id(speech_id: int) -> Optional[Dict[str, Any]]:
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM speech_practice_sessions WHERE id = ?", (speech_id,))
-    row = cursor.fetchone()
-    conn.close()
-    return _parse_speech_row(row) if row else None
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM speech_practice_sessions WHERE id = ?", (speech_id,))
+        row = cursor.fetchone()
+        return _parse_speech_row(row) if row else None
+    finally:
+        conn.close()
 
 
 def get_active_speech_session(student_id: int, session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
     conn = get_connection()
-    cursor = conn.cursor()
-    if session_id:
-        cursor.execute("""
-            SELECT * FROM speech_practice_sessions
-            WHERE student_id = ? AND session_id = ?
-            ORDER BY created_at DESC LIMIT 1
-        """, (student_id, session_id))
-    else:
-        cursor.execute("""
-            SELECT * FROM speech_practice_sessions
-            WHERE student_id = ?
-            ORDER BY created_at DESC LIMIT 1
-        """, (student_id,))
-    row = cursor.fetchone()
-    conn.close()
-    return _parse_speech_row(row) if row else None
+    try:
+        cursor = conn.cursor()
+        if session_id:
+            cursor.execute("""
+                SELECT * FROM speech_practice_sessions
+                WHERE student_id = ? AND session_id = ? AND state != 'COMPLETED'
+                ORDER BY created_at DESC, id DESC LIMIT 1
+            """, (student_id, session_id))
+        else:
+            cursor.execute("""
+                SELECT * FROM speech_practice_sessions
+                WHERE student_id = ? AND state != 'COMPLETED'
+                ORDER BY created_at DESC, id DESC LIMIT 1
+            """, (student_id,))
+        row = cursor.fetchone()
+        return _parse_speech_row(row) if row else None
+    finally:
+        conn.close()
 
 
 def update_speech_session(speech_id: int, updates: Dict[str, Any]) -> Dict[str, Any]:
+    valid_fields = {
+        "topic", "time_limit_seconds", "actual_duration_seconds", "required_points",
+        "transcript", "analysis_json", "grammar_issue_count", "covered_points",
+        "partial_points", "missing_points", "state", "attempt_number"
+    }
+    json_fields = {"required_points", "covered_points", "partial_points", "missing_points", "analysis_json"}
     conn = get_connection()
-    cursor = conn.cursor()
-    clauses = []
-    vals = []
-    json_fields = ["required_points", "covered_points", "partial_points", "missing_points", "analysis_json"]
-    for k, v in updates.items():
-        if k in json_fields and not isinstance(v, str):
-            v = json.dumps(v)
-        clauses.append(f"{k} = ?")
-        vals.append(v)
-    if clauses:
-        vals.append(speech_id)
-        cursor.execute(f"UPDATE speech_practice_sessions SET {', '.join(clauses)} WHERE id = ?", vals)
-        conn.commit()
-    cursor.execute("SELECT * FROM speech_practice_sessions WHERE id = ?", (speech_id,))
-    row = cursor.fetchone()
-    conn.close()
-    return _parse_speech_row(row) if row else {}
+    try:
+        cursor = conn.cursor()
+        clauses = []
+        vals = []
+        for k, v in updates.items():
+            if k not in valid_fields:
+                raise ValueError(f"Invalid speech_practice_sessions column: {k}")
+            if k in json_fields and not isinstance(v, str):
+                v = json.dumps(v)
+            clauses.append(f"{k} = ?")
+            vals.append(v)
+        if clauses:
+            vals.append(speech_id)
+            cursor.execute(f"UPDATE speech_practice_sessions SET {', '.join(clauses)} WHERE id = ?", vals)
+            conn.commit()
+        cursor.execute("SELECT * FROM speech_practice_sessions WHERE id = ?", (speech_id,))
+        row = cursor.fetchone()
+        return _parse_speech_row(row) if row else {}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def get_previous_speech_attempts(student_id: int, topic: str) -> List[Dict[str, Any]]:
     if not topic:
         return []
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT * FROM speech_practice_sessions
-        WHERE student_id = ? AND LOWER(topic) = LOWER(?) AND state = 'FEEDBACK'
-        ORDER BY created_at ASC
-    """, (student_id, topic.strip()))
-    rows = cursor.fetchall()
-    conn.close()
-    return [_parse_speech_row(r) for r in rows]
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT * FROM speech_practice_sessions
+            WHERE student_id = ? AND LOWER(topic) = LOWER(?) AND state = 'FEEDBACK'
+            ORDER BY created_at ASC, id ASC
+        """, (student_id, topic.strip()))
+        rows = cursor.fetchall()
+        return [_parse_speech_row(r) for r in rows]
+    finally:
+        conn.close()
 
 
 # Ensure database and tables exist on module import

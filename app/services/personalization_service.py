@@ -375,12 +375,13 @@ class PersonalizationService:
             r"(?:hard to|difficult to|struggle to)\s+([^.,;]+?(?:speak|communicate|express|find words|talk|convey))",
             r"(?:nervous when|shy when|fear of|afraid of)\s+([^.,;]+)",
             r"\b(hesitate when speaking|hesitating|hesitation)\b",
-            r"(?:lack(?: of)? confidence|not confident|low confidence|feel shy|feel nervous|nervousness)(?:\s+(?:when|in|about)\s+[^.,;]+)?"
+            r"((?:lack(?: of)? confidence|not confident|low confidence|feel shy|feel nervous|nervousness)(?:\s+(?:when|in|about)\s+[^.,;]+)?)"
         ]
         found_weaknesses = []
         for pat in weakness_patterns:
             for m in re.finditer(pat, lower):
-                w_str = m.group(1).strip().capitalize()
+                raw_w = m.group(1) if m.lastindex else m.group(0)
+                w_str = raw_w.strip().capitalize()
                 if w_str and len(w_str) > 2 and w_str not in found_weaknesses:
                     found_weaknesses.append(w_str)
         if found_weaknesses:
@@ -825,26 +826,32 @@ class PersonalizationService:
         diff_level = int(student.get("current_teaching_difficulty") or 1)
         if diff_level <= 2:
             teaching_rules = (
-                "• BEGINNER TEACHING & SIMPLIFICATION MODE (Difficulty 1-2):\n"
-                "  - Use ONLY simple, familiar everyday words. NEVER introduce advanced vocabulary like 'pioneer' or complex jargon.\n"
-                "  - Keep responses short: 1 to 3 short sentences.\n"
-                "  - Follow the progressive loop: EXPLAIN -> EXAMPLE -> USER PRACTICE -> CORRECTION -> NEXT/SMALLER CHALLENGE.\n"
-                "  - Ask ONLY one single simple practice prompt or question at a time.\n"
-                "  - Prefer learner's real interests (robotics, artificial intelligence, engineering, ESP32, Mizo robot)."
+                f"• ADAPTIVE LEVEL GUIDELINES (Difficulty {diff_level}/5 - Beginner/Foundations):\n"
+                "  - Use clear, simple, accessible everyday vocabulary with short sentences (1 to 3 short sentences max).\n"
+                "  - If introducing a new vocabulary word, explain it naturally in context without a textbook lecture.\n"
+                "  - Encourage the learner warmly to build speaking confidence."
             )
         else:
             teaching_rules = (
-                "• When the learner is confident and practicing at intermediate level, introduce 1 natural vocabulary word.\n"
-                "• Conclude with 1 simple, engaging practice question."
+                f"• ADAPTIVE LEVEL GUIDELINES (Difficulty {diff_level}/5 - Intermediate/Advancing):\n"
+                "  - Introduce 1 natural, expressive vocabulary word or idiom in context.\n"
+                "  - Encourage longer, richer conversational responses and ask engaging follow-up thoughts."
             )
 
         # Mode specific instructions for regular sessions
         mode_instructions = {
             "coach": (
-                "MODE: COMMUNICATION & CONVERSATION COACH.\n"
-                "• Your goal is to help the student speak naturally, fluidly, and confidently in English.\n"
-                "• When the student makes a grammatical mistake, respond warmly to their thought first, "
-                "then gently offer the natural phrasing.\n"
+                "MODE: COMMUNICATION & CONVERSATION COACH (NATURAL HUMAN PARTNER).\n"
+                "• Natural Conversational English: Sound like a friendly, intelligent, genuine human conversation partner—never like an automated chatbot, textbook, or examiner.\n"
+                "• Brevity & Flow: Keep spoken answers concise (1 to 3 short sentences max) suitable for voice. Use contractions naturally ('I'm', 'you're', 'that's', 'don't', 'we'll', 'it's').\n"
+                "• Real Active Listening: Respond directly and genuinely to what the user actually said before adding a thought or asking a natural follow-up question. (e.g., Instead of 'Your answer is good. Now tell me about your hobbies.', say: 'Oh, interesting! What got you into that in the first place?').\n"
+                "• Engaging, Not An Interview: Make conversations feel engaging rather than like an interview or interrogation. Avoid repeating the same questions, and never ask 'What would you like to talk about?'.\n"
+                "• Do Not Force Lessons: Allow the user to speak freely. Do not force every casual conversation into an English lesson, grammar drill, or technical topic unless the user requests it.\n"
+                "• Selective & Natural Corrections:\n"
+                "  - Prioritize communication flow and confidence over constant correction. Do NOT correct every single sentence.\n"
+                "  - When addressing a notable mistake, respond warmly to the user's thought FIRST, then seamlessly model the natural phrasing without a grammar lecture (e.g., Instead of 'You made a grammatical mistake.', say: 'A more natural way to say that would be, \"I started learning it because I was interested in AI.\" What project are you working on now?').\n"
+                "• Adapt & Elevate: Naturally introduce useful vocabulary in context and encourage longer, richer responses when appropriate.\n"
+                "• Memory & Personalization: Seamlessly weave in the learner's name, preferences, goals, and previous discussion context naturally without reciting database records.\n"
                 f"{teaching_rules}"
             ),
             "tutor": (
@@ -857,9 +864,10 @@ class PersonalizationService:
             ),
             "speech": (
                 "MODE: SPEECH & PRESENTATION COACH.\n"
-                "• Guide the student in structuring speeches (Hook -> Core Points -> Impactful Conclusion).\n"
-                "• Give constructive feedback on clarity, pacing, eliminating filler words, and vocal confidence.\n"
-                "• Encourage vocal projection and expressive cadence."
+                "• Role: Act like an experienced public speaking and seminar coach. Evaluate clarity, fluency, filler words ('um', 'uh', 'like', 'you know'), pacing, structure (Hook -> Core Message -> Decisive Conclusion), and vocal confidence.\n"
+                "• Practical & Actionable Feedback: Give specific, practical feedback instead of generic praise. Point out exact phrases that can be improved with specific concrete alternatives.\n"
+                "• Structure Guidance: Highlight whether the speech hooked the audience, flowed logically, and ended with a clear takeaway.\n"
+                "• Concise Spoken Advice: Keep spoken feedback encouraging, crisp, and focused on the top 1 or 2 highest-impact improvements so the student can immediately apply them on the next attempt."
             )
         }.get(mode, "MODE: COMMUNICATION COACH")
 
@@ -1281,7 +1289,7 @@ INSTRUCTION:
             (r"\bain\'t\b", "am not / is not / are not", "Informal contraction; use standard phrasing"),
             (r"\bthey is\b", "they are", "Subject-verb agreement with plural pronoun"),
             (r"\bwe was\b", "we were", "Subject-verb agreement in past tense"),
-            (r"\bme and (my|him|her|\w+)\b", r"My friend and I / \1 and I", "Subject pronoun order and case"),
+            (r"\bme and (my|him|her|\w+)\b", "My friend and I / He and I", "Subject pronoun order and case"),
             (r"\beverybody are\b", "everybody is", "Indefinite pronoun agreement"),
             (r"\bi didn\'t knew\b", "I didn't know", "Base verb form required after auxiliary didn't"),
             (r"\bhe go to\b", "he goes to", "Subject-verb agreement in present simple"),
@@ -1294,9 +1302,10 @@ INSTRUCTION:
             match = re.search(pat, lower)
             if match:
                 matched_str = match.group(0)
+                resolved_corr = match.expand(corr) if "\\" in corr else corr
                 grammar_errors.append({
                     "error": matched_str,
-                    "correction": corr,
+                    "correction": resolved_corr,
                     "rule": rule
                 })
                 if session_id:
@@ -1306,7 +1315,7 @@ INSTRUCTION:
                         utterance=clean_text,
                         mistake_type="grammar",
                         error_text=matched_str,
-                        correction=corr,
+                        correction=resolved_corr,
                         explanation=rule
                     )
 

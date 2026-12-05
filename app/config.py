@@ -53,12 +53,12 @@ class Settings(BaseSettings):
     DEFAULT_TTS_VOICE: str = os.getenv("DEFAULT_TTS_VOICE", "en-US-GuyNeural")
     DEFAULT_TTS_RATE: str = os.getenv("DEFAULT_TTS_RATE", "+0%")
     DEFAULT_TTS_PITCH: str = os.getenv("DEFAULT_TTS_PITCH", "+0Hz")
-    DEFAULT_TTS_VOLUME: str = os.getenv("DEFAULT_TTS_VOLUME", "+100%")
+    DEFAULT_TTS_VOLUME: str = os.getenv("DEFAULT_TTS_VOLUME", "+0%")
     TTS_LANGUAGE: str = os.getenv("TTS_LANGUAGE", "en-US")
     TTS_VOICE: str = os.getenv("DEFAULT_TTS_VOICE", "en-US-GuyNeural")
     TTS_RATE: str = os.getenv("DEFAULT_TTS_RATE", "+0%")
     TTS_PITCH: str = os.getenv("DEFAULT_TTS_PITCH", "+0Hz")
-    TTS_VOLUME: str = os.getenv("DEFAULT_TTS_VOLUME", "+100%")
+    TTS_VOLUME: str = os.getenv("DEFAULT_TTS_VOLUME", "+0%")
 
     # Voice State Machine & Audio Timing Settings
     SILENCE_TIMEOUT_SECONDS: float = 3.0
@@ -67,7 +67,11 @@ class Settings(BaseSettings):
     MIN_ASSESSMENT_WORDS: int = 12
 
     # Hardware & Device Settings
-    DEFAULT_DEVICE_KEY: str = os.getenv("DEFAULT_DEVICE_KEY", "mizo_esp32_secret_key_123")
+    DEFAULT_DEVICE_KEY: str = os.getenv("DEFAULT_DEVICE_KEY", "")
+    ADMIN_API_KEY: str = os.getenv("ADMIN_API_KEY", "")
+    REQUIRE_AUTH: bool = os.getenv("REQUIRE_AUTH", "false").lower() in ("true", "1", "yes")
+    REQUIRE_DEVICE_AUTH: bool = os.getenv("REQUIRE_DEVICE_AUTH", "false").lower() in ("true", "1", "yes")
+    CORS_ALLOWED_ORIGINS: str = os.getenv("CORS_ALLOWED_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000")
     AUDIO_SAMPLE_RATE: int = 16000  # 16kHz audio for ESP32 INMP441 & MAX98357A
     AUDIO_CHANNELS: int = 1         # Mono
     HARDWARE_TEST_MODE: bool = os.getenv("HARDWARE_TEST_MODE", "false").lower() in ("true", "1", "yes")

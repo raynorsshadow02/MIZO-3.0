@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Query, HTTPException
+from fastapi import APIRouter, Depends, Query, HTTPException
 from typing import List, Optional, Dict, Any
 from app.db.database import (
     PROTOTYPE_STUDENT_ID,
@@ -9,9 +9,14 @@ from app.db.database import (
     get_student
 )
 from app.services.tutor_service import SubjectTutorService
+from app.services.security import verify_admin_access
 from app.db.models import NewChatRequest
 
-router = APIRouter(prefix="/api/v1/conversations", tags=["Conversations"])
+router = APIRouter(
+    prefix="/api/v1/conversations",
+    tags=["Conversations"],
+    dependencies=[Depends(verify_admin_access)],
+)
 
 
 @router.get("")
@@ -49,7 +54,12 @@ async def start_new_chat(payload: Optional[NewChatRequest] = None) -> Dict[str, 
     sid = payload.student_id if payload and payload.student_id is not None else PROTOTYPE_STUDENT_ID
     mode = payload.mode if payload and payload.mode else "coach"
 
+    if not get_student(sid):
+        raise HTTPException(status_code=404, detail=f"Student #{sid} not found")
+
     session = create_session(student_id=sid, mode=mode)
+    if not session or "session_id" not in session:
+        raise HTTPException(status_code=500, detail="Failed to create new chat session")
     sess_id = session["session_id"]
 
     # Reset in-memory cached context and tutor state for the new chat session
@@ -61,7 +71,7 @@ async def start_new_chat(payload: Optional[NewChatRequest] = None) -> Dict[str, 
         "session_id": sess_id,
         "student_id": sid,
         "mode": mode,
-        "created_at": session.get("start_time")
+        "created_at": session.get("created_at") or session.get("start_time")
     }
 
 

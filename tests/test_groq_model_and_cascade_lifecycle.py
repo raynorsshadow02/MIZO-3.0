@@ -150,6 +150,9 @@ def test_case_8_server_restart_persistence(client):
     cfg = llm_service.get_provider_config("groq")
     assert cfg.get("model") == test_model
 
+    # Teardown: restore default groq model for subsequent tests
+    client.post("/api/v1/admin/settings", json={"groq_model": "openai/gpt-oss-120b"})
+
 
 # 9. Old deprecated model exists in database -> migration/default handling works
 def test_case_9_database_migration_deprecated_model():

@@ -1,10 +1,15 @@
-from fastapi import APIRouter, Request, UploadFile, File, Form, Query, HTTPException
+from fastapi import APIRouter, Depends, Request, UploadFile, File, Form, Query, HTTPException
+from app.services.security import verify_admin_access
 from typing import Optional, Dict, Any
 from app.services.voice_service import voice_manager
 from app.api.esp32 import _process_esp32_audio_core
 from app.db.database import get_db_settings, update_db_settings
 
-router = APIRouter(prefix="/api/v1/audio", tags=["Audio System"])
+router = APIRouter(
+    prefix="/api/v1/audio",
+    tags=["Audio System"],
+    dependencies=[Depends(verify_admin_access)],
+)
 
 
 @router.get("/mode")

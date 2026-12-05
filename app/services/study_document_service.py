@@ -316,9 +316,9 @@ class StudyDocumentService:
             raise ValueError("No syllabus units or topics could be extracted from this document.")
 
         # Determine target subject
-        if target_subject_id:
-            sub = get_subject(target_subject_id)
-            sub_id = target_subject_id if sub else create_subject(doc_title, f"Extracted from {original_filename}")
+        is_existing_subject = bool(target_subject_id and get_subject(target_subject_id))
+        if is_existing_subject:
+            sub_id = target_subject_id
         else:
             sub_id = create_subject(doc_title, f"Extracted from {original_filename}")
 
@@ -332,16 +332,21 @@ class StudyDocumentService:
             page_count=page_count
         )
 
-        # Clear old units for this subject on fresh document upload to avoid duplicates
-        conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM syllabus_units WHERE subject_id = ?", (sub_id,))
-        conn.commit()
-        conn.close()
+        # Preserve existing units when appending another document to an existing subject; only offset unit numbering
+        unit_offset = 0
+        if is_existing_subject:
+            conn = get_connection()
+            try:
+                cursor = conn.cursor()
+                cursor.execute("SELECT COALESCE(MAX(unit_number), 0) FROM syllabus_units WHERE subject_id = ?", (sub_id,))
+                row = cursor.fetchone()
+                unit_offset = int(row[0] or 0) if row else 0
+            finally:
+                conn.close()
 
         total_topics = 0
         for u in units:
-            unit_num = u.get("unit_number", 1)
+            unit_num = unit_offset + int(u.get("unit_number", 1))
             u_title = u.get("title", f"Unit {unit_num}")
             u_desc = u.get("description", "")
             unit_id = add_syllabus_unit(sub_id, u_title, unit_num, u_desc)

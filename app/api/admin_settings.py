@@ -1,10 +1,14 @@
-from fastapi import APIRouter, HTTPException
-from typing import Dict, Any, List, Optional
+from fastapi import APIRouter, Depends, HTTPException
+from typing import Dict, Any
 from app.db.database import get_db_settings, update_db_settings, mask_api_key
-from app.db.models import SystemSettingsUpdate, SystemStatusResponse, ProviderStatusItem
 from app.services.llm_service import llm_service
+from app.services.security import verify_admin_access
 
-router = APIRouter(prefix="/api/v1/admin/settings", tags=["Admin Settings"])
+router = APIRouter(
+    prefix="/api/v1/admin/settings",
+    tags=["Admin Settings"],
+    dependencies=[Depends(verify_admin_access)],
+)
 
 
 @router.get("")
@@ -19,6 +23,9 @@ async def get_settings():
         # Never expose raw plaintext secret to client
         safe_data[key] = ""
     return safe_data
+
+
+from app.db.models import SystemSettingsUpdate
 
 
 @router.post("")
@@ -36,7 +43,10 @@ async def save_settings(payload: SystemSettingsUpdate):
         if audio_mode_clean not in {"esp32", "laptop"}:
             raise HTTPException(status_code=400, detail=f"Invalid audio_mode: {audio_mode}. Must be 'esp32' or 'laptop'.")
         updates["audio_mode"] = audio_mode_clean
-    updated = update_db_settings(updates)
+    try:
+        updated = update_db_settings(updates)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
 
     # Mask secrets in returned response
     safe_updated = dict(updated)
@@ -109,7 +119,11 @@ async def get_provider_models(provider: str):
 
 
 # Secondary router to support exact route: GET /api/v1/admin/providers/{provider}/models
-providers_router = APIRouter(prefix="/api/v1/admin/providers", tags=["Admin Providers"])
+providers_router = APIRouter(
+    prefix="/api/v1/admin/providers",
+    tags=["Admin Providers"],
+    dependencies=[Depends(verify_admin_access)],
+)
 
 @providers_router.get("/{provider}/models")
 async def get_admin_provider_models_alt(provider: str):
