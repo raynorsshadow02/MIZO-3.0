@@ -1456,22 +1456,105 @@ function setVoiceState(newState, reason = "") {
     console.log("[VOICE] Microphone: ACTIVE");
   }
 
-  // Synchronize Mizo Animated Face Panel
-  if (newState === VoiceState.SPEAKING) {
-    updateMizoFace("speaking");
-  } else if (newState === VoiceState.PROCESSING || newState === VoiceState.PROCESSING_ASSESSMENT) {
-    updateMizoFace("thinking");
-  } else if (newState === VoiceState.ACTIVE_LISTENING || newState === VoiceState.CAPTURING || newState === VoiceState.WAKE_DETECTED || newState === VoiceState.ASSESSMENT_RECORDING) {
-    updateMizoFace("listening");
-  } else if (newState === VoiceState.ERROR_RECOVERY) {
+function syncLiveVoiceUi(phase, onboardingActive = false) {
+  const btnRecord = document.getElementById("btn-mic-record");
+  const recordBtnText = document.getElementById("record-btn-text");
+  const recordStatus = document.getElementById("record-status-text");
+  const waveform = document.getElementById("sim-waveform");
+  const stateBadge = document.getElementById("voice-state-badge");
+
+  if (phase === "listening") {
+    updateMizoFace(
+      "listening",
+      "Listening...",
+      currentAudioMode === "esp32" ? "Taking input from ESP32 INMP441 mic • Speak now" : "Microphone active • Capturing speech"
+    );
+    if (btnRecord) btnRecord.classList.add("recording");
+    if (recordBtnText) recordBtnText.textContent = "Listening";
+    if (recordStatus) recordStatus.textContent = "🎙️ Mizo is taking input — speak clearly now...";
+    if (waveform) waveform.classList.remove("playing");
+    setSilenceBadge("🗣️ Taking input (Listening...)", "speaking");
+    if (stateBadge && !isMicMuted) {
+      stateBadge.className = "voice-state-badge capturing";
+      stateBadge.textContent = "CAPTURING";
+    }
+  } else if (phase === "thinking") {
+    updateMizoFace("thinking", "Thinking... Let me figure that out", "Processing speech & formulating response...");
+    if (btnRecord) btnRecord.classList.remove("recording");
+    if (recordBtnText) recordBtnText.textContent = "Thinking";
+    if (recordStatus) recordStatus.textContent = "⚡ Mizo is thinking & formulating reply...";
+    if (waveform) waveform.classList.remove("playing");
+    setSilenceBadge("⚡ Mizo thinking & answering...", "thinking");
+    if (stateBadge && !isMicMuted) {
+      stateBadge.className = "voice-state-badge processing";
+      stateBadge.textContent = "PROCESSING";
+    }
+  } else if (phase === "speaking") {
+    updateMizoFace(
+      "speaking",
+      "Mizo is speaking...",
+      currentAudioMode === "esp32" ? "Delivering voice through ESP32 MAX98357A speaker" : "Delivering spoken response via laptop speakers"
+    );
+    if (btnRecord) btnRecord.classList.remove("recording");
+    if (recordBtnText) recordBtnText.textContent = "Speaking";
+    if (recordStatus) recordStatus.textContent = "🔊 Mizo is speaking...";
+    if (waveform) waveform.classList.add("playing");
+    setSilenceBadge("🔊 Mizo speaking...", "playing");
+    if (stateBadge && !isMicMuted) {
+      stateBadge.className = "voice-state-badge speaking";
+      stateBadge.textContent = "SPEAKING";
+    }
+  } else if (phase === "snoozed") {
+    updateMizoFace("idle", 'Snoozed — Say "Hey Mizo" or tap Mic', "Waiting in standby • Say 'Hey Mizo' or click 🎤 Voice");
+    if (btnRecord) btnRecord.classList.remove("recording");
+    if (recordBtnText) recordBtnText.textContent = "Voice";
+    if (recordStatus) recordStatus.textContent = "💤 Snoozed • Say 'Hey Mizo' or click 🎤 Voice";
+    if (waveform) waveform.classList.remove("playing");
+    setSilenceBadge(isMicMuted ? "Microphone Muted" : "💤 SNOOZED • Say 'Hey Mizo'", "normal");
+    if (stateBadge && !isMicMuted) {
+      stateBadge.className = "voice-state-badge wake-only";
+      stateBadge.textContent = "WAKE_LISTENING • Say 'Hey Mizo'";
+    }
+  } else if (phase === "error") {
     updateMizoFace("error", "Error", "Voice pipeline recovering");
+    if (btnRecord) btnRecord.classList.remove("recording");
+    if (recordBtnText) recordBtnText.textContent = "Voice";
+    if (waveform) waveform.classList.remove("playing");
+    setSilenceBadge("⚠️ Recovering connection...", "normal");
   } else {
-    if (isMizoSpeaking && currentAudioMode === "laptop") {
-      updateMizoFace("speaking");
-    } else if (!isStudentOnboardingComplete) {
+    if (onboardingActive) {
       updateMizoFace("onboarding");
     } else {
       updateMizoFace("idle");
+    }
+    if (btnRecord) btnRecord.classList.remove("recording");
+    if (recordBtnText) recordBtnText.textContent = "Voice";
+    if (waveform) waveform.classList.remove("playing");
+    if (recordStatus && !isProcessingBackend) {
+      recordStatus.textContent = (currentAudioMode === "esp32")
+        ? (esp32HardwareConnected ? "🟢 Ready • Say 'Hey Mizo' or click 🎤 Voice" : "🔴 ESP32-S3 Disconnected • Switch to Laptop Audio or connect hardware")
+        : "🟢 Ready • Say 'Hey Mizo' or click 🎤 Voice";
+    }
+    setSilenceBadge("🟢 Ready (Listening...)", "playing");
+  }
+}
+
+  // Synchronize Mizo Animated Face Panel, Mic Button, and Waveform together
+  if (newState === VoiceState.SPEAKING) {
+    syncLiveVoiceUi("speaking", !isStudentOnboardingComplete);
+  } else if (newState === VoiceState.PROCESSING || newState === VoiceState.PROCESSING_ASSESSMENT) {
+    syncLiveVoiceUi("thinking", !isStudentOnboardingComplete);
+  } else if (newState === VoiceState.ACTIVE_LISTENING || newState === VoiceState.CAPTURING || newState === VoiceState.WAKE_DETECTED || newState === VoiceState.ASSESSMENT_RECORDING) {
+    syncLiveVoiceUi("listening", !isStudentOnboardingComplete);
+  } else if (newState === VoiceState.ERROR_RECOVERY) {
+    syncLiveVoiceUi("error", !isStudentOnboardingComplete);
+  } else {
+    if (isMizoSpeaking && currentAudioMode === "laptop") {
+      syncLiveVoiceUi("speaking", !isStudentOnboardingComplete);
+    } else if (newState === VoiceState.SNOOZED || newState === VoiceState.STANDBY || newState === VoiceState.WAKE_LISTENING || newState === VoiceState.WAKE_ONLY) {
+      syncLiveVoiceUi("snoozed", !isStudentOnboardingComplete);
+    } else {
+      syncLiveVoiceUi("idle", !isStudentOnboardingComplete);
     }
   }
 
@@ -1775,8 +1858,10 @@ function isVoiceIdleState(state) {
   return state === VoiceState.WAKE_LISTENING || state === VoiceState.STANDBY || state === VoiceState.WAKE_ONLY || state === VoiceState.SNOOZED;
 }
 
-function handleWakeWordDetected(fullTranscript) {
-  if (isMicMuted || !isVoiceIdleState(currentVoiceState)) return;
+function handleWakeWordDetected(fullTranscript, forceWake = false) {
+  if (isMicMuted) return;
+  if (!forceWake && !isVoiceIdleState(currentVoiceState)) return;
+  if (!forceWake && window._stopCommandCooldownUntil && Date.now() < window._stopCommandCooldownUntil) return;
 
   stopWakeWordListener();
 
@@ -1788,8 +1873,13 @@ function handleWakeWordDetected(fullTranscript) {
 
   const remainingText = extractMizoTrailingText(fullTranscript);
 
-  showToast("🎙️ 'Mizo' recognized! Active mode enabled.");
+  showToast("🎙️ 'Mizo' recognized! Taking input...");
   playWakeChime();
+
+  if (currentAudioMode !== "laptop") {
+    triggerEsp32ManualListen("wake_button_mizo");
+    return;
+  }
 
   if (remainingText.length > 0) {
     // Treat trailing words as direct user input / turn
@@ -1798,19 +1888,22 @@ function handleWakeWordDetected(fullTranscript) {
     if (textInput) textInput.value = remainingText;
     sendTextMessage(remainingText);
   } else {
-    // Wake phrase alone -> transition to ACTIVE_LISTENING & start hands-free listening
+    // Wake phrase alone -> transition to ACTIVE_LISTENING & start hands-free listening immediately
     setVoiceState(VoiceState.ACTIVE_LISTENING, "wake_phrase");
+    syncLiveVoiceUi("listening", !isStudentOnboardingComplete);
     console.log("[VOICE] Listening for user request");
-    setSilenceBadge("🟢 Listening for your question...", "playing");
-    if (currentAudioMode === "laptop") {
+    if (!isRecording) {
       startVoiceRecording(true);
     }
   }
 }
 
-function executeMizoStop() {
+function executeMizoStop(notifyBackend = true) {
   console.log("[VOICE] Stop command detected");
   console.log("[Voice SM] 'Mizo stop' control command received.");
+  window._stopCommandCooldownUntil = Date.now() + 1200;
+  window._optimisticPhaseHoldUntil = 0;
+  _lastSyncedPhase = "snoozed";
   setVoiceState(VoiceState.STOPPING, "mizo_stop_command");
 
   const btnVoiceMode = document.getElementById("btn-toggle-voice-mode");
@@ -1823,13 +1916,16 @@ function executeMizoStop() {
   }
   clearTimeout(window._manualActivationUiTimer);
 
-  // 1. Immediately halt audio playback
+  // 1. Immediately halt audio playback (HTMLAudio + browser SpeechSynthesis fallback)
   if (laptopAudioPlayer) {
     try {
       laptopAudioPlayer.pause();
       laptopAudioPlayer.currentTime = 0;
     } catch (e) {}
     laptopAudioPlayer = null;
+  }
+  if (window.speechSynthesis) {
+    try { window.speechSynthesis.cancel(); } catch (e) {}
   }
   const player = document.getElementById("sim-audio-player");
   if (player) {
@@ -1840,6 +1936,8 @@ function executeMizoStop() {
   if (waveform) waveform.classList.remove("playing");
   isMizoSpeaking = false;
   isMikazaSpeaking = false;
+  isProcessingBackend = false;
+  isAssessmentFinalizing = false;
 
   // 2. Abort any running network/generation requests
   if (currentAbortController) {
@@ -1853,9 +1951,21 @@ function executeMizoStop() {
   }
   isRecording = false;
 
-  // 4. Return to SNOOZED / WAKE_LISTENING mode with listener active
+  // 4. Notify backend + ESP32-S3 hardware immediately so hardware playback/VAD stops too
+  if (notifyBackend) {
+    const stopHeaders = {};
+    const storedAdminKey = localStorage.getItem("mizo_admin_key");
+    if (storedAdminKey) stopHeaders["X-Admin-Key"] = storedAdminKey;
+    fetch("/api/v1/esp32/stop", {
+      method: "POST",
+      headers: stopHeaders,
+      keepalive: true
+    }).catch(() => {});
+  }
+
+  // 5. Return to SNOOZED / WAKE_LISTENING mode
   setVoiceState(VoiceState.SNOOZED, "mizo_stop_command");
-  showToast("🛑 'Mizo stop' executed. Standby mode active.");
+  showToast("🛑 'Mizo stop' executed. Snoozed — everything stopped.");
 }
 const executeMikazaStop = executeMizoStop;
 
@@ -2360,7 +2470,8 @@ async function toggleManualVoiceActivation() {
       headers: devHeaders,
       body: JSON.stringify({
         action: isCurrentlyActive ? "deactivate" : "activate",
-        timeout_seconds: 30.0
+        timeout_seconds: 30.0,
+        trigger_capture: !isCurrentlyActive
       })
     });
 
@@ -2400,6 +2511,54 @@ async function toggleManualVoiceActivation() {
   }
 }
 
+async function triggerEsp32ManualListen(source = "mic_button") {
+  const btn = document.getElementById("btn-toggle-voice-mode");
+  const label = document.getElementById("voice-mode-label");
+
+  window._optimisticPhaseHoldUntil = Date.now() + 2500;
+  _lastSyncedPhase = "listening";
+  if (btn) btn.classList.add("active");
+  if (label) label.textContent = "ESP32 Listening (Speak Now)...";
+  setVoiceState(VoiceState.CAPTURING, source);
+  syncLiveVoiceUi("listening", !isStudentOnboardingComplete);
+
+  try {
+    const devHeaders = { "Content-Type": "application/json" };
+    const storedDevKey = localStorage.getItem("mizo_device_key");
+    if (storedDevKey) devHeaders["X-Device-Key"] = storedDevKey;
+    const storedAdminKey = localStorage.getItem("mizo_admin_key");
+    if (storedAdminKey) devHeaders["X-Admin-Key"] = storedAdminKey;
+
+    const res = await fetch("/api/v1/esp32/manual_activate", {
+      method: "POST",
+      headers: devHeaders,
+      body: JSON.stringify({
+        action: "activate",
+        timeout_seconds: 30.0,
+        trigger_capture: true
+      })
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || `HTTP ${res.status}`);
+    }
+    showToast(esp32HardwareConnected
+      ? "🎙️ Listening on ESP32-S3 INMP441 mic — speak now!"
+      : "🎙️ Voice activated (connect ESP32-S3 hardware or switch to Laptop Audio Mode).");
+
+    clearTimeout(window._manualActivationUiTimer);
+    window._manualActivationUiTimer = setTimeout(() => {
+      if (btn && btn.classList.contains("active")) {
+        btn.classList.remove("active");
+        if (label) label.textContent = "Manual Voice Activation (Fallback)";
+      }
+    }, 30000);
+  } catch (err) {
+    console.error("ESP32 manual capture trigger failed:", err);
+    showToast(`❌ Could not start ESP32 capture: ${err.message}`, true);
+  }
+}
+
 function setupAudioBench() {
   // 1. Toggle Live Continuous Voice Mode Button (Laptop mic in Laptop mode / ESP32 Manual Fallback in Robot mode)
   const btnVoiceMode = document.getElementById("btn-toggle-voice-mode");
@@ -2425,14 +2584,14 @@ function setupAudioBench() {
         if (isRecording) {
           stopVoiceRecording();
         } else {
+          if (isVoiceIdleState(currentVoiceState)) {
+            setVoiceState(VoiceState.ACTIVE_LISTENING, "mic_button_wake");
+          }
+          syncLiveVoiceUi("listening", !isStudentOnboardingComplete);
           startVoiceRecording(false);
         }
       } else {
-        if (esp32HardwareConnected) {
-          showToast("🎙️ Hardware Mode: User speech is captured via the ESP32-S3 INMP441 microphone.");
-        } else {
-          showToast("⚠️ ESP32-S3 hardware is disconnected or unavailable. Switch to Laptop Audio Mode above to use your laptop microphone.", true);
-        }
+        triggerEsp32ManualListen("btn_mic_record");
       }
     });
   }
@@ -2448,10 +2607,14 @@ function setupAudioBench() {
         if (isRecording) {
           stopVoiceRecording();
         } else {
+          if (isVoiceIdleState(currentVoiceState)) {
+            setVoiceState(VoiceState.ACTIVE_LISTENING, "face_tap_wake");
+          }
+          syncLiveVoiceUi("listening", !isStudentOnboardingComplete);
           startVoiceRecording(false);
         }
       } else {
-        toggleManualVoiceActivation();
+        triggerEsp32ManualListen("face_panel_tap");
       }
     });
   }
@@ -2485,7 +2648,7 @@ function setupAudioBench() {
   // 6. Development Fallback "Mizo" button
   const btnDevWake = document.getElementById("btn-dev-wake-phrase");
   if (btnDevWake) {
-    btnDevWake.addEventListener("click", () => handleWakeWordDetected("Mizo"));
+    btnDevWake.addEventListener("click", () => handleWakeWordDetected("Mizo", true));
   }
 
   // 7. Wake Word Toggle Checkbox
@@ -2590,6 +2753,7 @@ function initWakeWordListener() {
 
     recognizer.onresult = (event) => {
       if (!isWakeWordEnabled || isMicMuted || localWakeTriggered || !isVoiceIdleState(currentVoiceState)) return;
+      if (window._stopCommandCooldownUntil && Date.now() < window._stopCommandCooldownUntil) return;
 
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const res = event.results[i];
@@ -2707,7 +2871,7 @@ async function sendAudioToBackend(audioBlob, isAssessment = false) {
     }
 
     if (data.is_control_command && data.command === "stop") {
-      executeMikazaStop();
+      executeMikazaStop(false);
       return;
     }
 
@@ -2794,6 +2958,11 @@ async function sendTextMessage(overrideText = null) {
 
     if (currentVoiceState === VoiceState.WAKE_ONLY || currentVoiceState === VoiceState.STANDBY || currentVoiceState === VoiceState.SNOOZED) {
       console.log("[Voice SM] Late response discarded due to stop command.");
+      return;
+    }
+
+    if (data.is_control_command && data.command === "stop") {
+      executeMizoStop(false);
       return;
     }
 
@@ -3336,12 +3505,36 @@ function setupEventListeners() {
     btnAddDevice.addEventListener("click", async () => {
       const name = prompt("Enter device name (e.g., 'Classroom Robot 2'):", "ESP32-S3 Node");
       if (!name) return;
-      await fetch("/api/v1/devices", {
+      const res = await fetch("/api/v1/devices", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ device_name: name })
       });
-      showToast("Device registered!");
+      if (!res.ok) {
+        showToast("Failed to register device", "error");
+        return;
+      }
+      const created = await res.json();
+      const banner = document.getElementById("new-device-key-banner");
+      const nameEl = document.getElementById("new-device-key-name");
+      const valEl = document.getElementById("new-device-key-value");
+      const copyBtn = document.getElementById("btn-copy-device-key");
+      if (banner && valEl && created.api_key) {
+        if (nameEl) nameEl.textContent = created.device_name || name;
+        valEl.textContent = created.api_key;
+        banner.style.display = "block";
+        if (copyBtn) {
+          copyBtn.onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(created.api_key);
+              showToast("Device API key copied!");
+            } catch (e) {
+              showToast("Select and copy the key shown above.");
+            }
+          };
+        }
+      }
+      showToast("Device registered! Copy the key shown above.");
       loadDevices();
     });
   }
@@ -4502,9 +4695,75 @@ async function analyzeSpeechRehearsal(transcript, durationSeconds = null) {
 // -------------------------------------------------------------
 // ESP32-S3 Hardware Exclusive Audio Monitoring
 // -------------------------------------------------------------
+let _lastSeenTurnSeq = -1;
+let _lastSyncedPhase = "";
+
 function initESP32HardwareMonitoring() {
   checkESP32HardwareStatus();
-  setInterval(checkESP32HardwareStatus, 3500);
+  syncLiveVoiceStateFromBackend();
+  setInterval(checkESP32HardwareStatus, 2500);
+  setInterval(syncLiveVoiceStateFromBackend, 500);
+}
+
+async function syncLiveVoiceStateFromBackend() {
+  // In Laptop mode during active local interaction, local state machine already updates UI at 60fps
+  if (currentAudioMode === "laptop" && (isProcessingBackend || isRecording || isMizoSpeaking)) {
+    return;
+  }
+  try {
+    const vRes = await fetch("/api/v1/esp32/voice_state");
+    if (!vRes.ok) return;
+    const vData = await vRes.json();
+
+    if (typeof vData.onboarding_active === "boolean") {
+      isStudentOnboardingComplete = !vData.onboarding_active;
+    }
+
+    if (typeof vData.turn_seq === "number") {
+      if (_lastSeenTurnSeq >= 0 && vData.turn_seq > _lastSeenTurnSeq) {
+        loadActiveSession();
+      }
+      _lastSeenTurnSeq = vData.turn_seq;
+    }
+
+    const hwPhase = vData.hw_phase || "";
+    const bState = vData.voice_state || "";
+    const isBackendSnoozed = Boolean(vData.is_snoozed) || ["WAKE_LISTENING", "STANDBY", "SNOOZED", "PAUSED", "WAKE_ONLY"].includes(bState);
+
+    let effectivePhase = "idle";
+    if (hwPhase === "speaking" || bState === "SPEAKING") {
+      effectivePhase = "speaking";
+    } else if (hwPhase === "thinking" || bState === "PROCESSING" || bState === "PROCESSING_ASSESSMENT") {
+      effectivePhase = "thinking";
+    } else if (hwPhase === "listening" || bState === "CAPTURING" || bState === "WAKE_DETECTED") {
+      effectivePhase = "listening";
+    } else if (bState === "ERROR_RECOVERY") {
+      effectivePhase = "error";
+    } else if (hwPhase === "snoozed" || isBackendSnoozed) {
+      effectivePhase = "snoozed";
+    } else if (bState === "ACTIVE_LISTENING") {
+      effectivePhase = "listening";
+    }
+
+    if (currentAudioMode !== "laptop") {
+      if (effectivePhase === "snoozed" && !isVoiceIdleState(currentVoiceState)) {
+        currentVoiceState = VoiceState.SNOOZED;
+      } else if (effectivePhase === "listening" && isVoiceIdleState(currentVoiceState)) {
+        currentVoiceState = VoiceState.ACTIVE_LISTENING;
+      }
+    }
+
+    if (window._optimisticPhaseHoldUntil && Date.now() < window._optimisticPhaseHoldUntil && (effectivePhase === "snoozed" || effectivePhase === "idle")) {
+      return;
+    }
+
+    if (effectivePhase !== _lastSyncedPhase) {
+      _lastSyncedPhase = effectivePhase;
+      syncLiveVoiceUi(effectivePhase, Boolean(vData.onboarding_active));
+    }
+  } catch (e) {
+    // Silent catch for 500ms background state sync
+  }
 }
 
 async function testSpeakerAudio() {
@@ -4552,8 +4811,8 @@ async function checkESP32HardwareStatus() {
       if (esp32StatusPill) {
         esp32StatusPill.className = "audio-mode-status-pill status-connected";
       }
-      if (recordStatus && !isProcessingBackend && currentAudioMode === "esp32") {
-        recordStatus.textContent = "🟢 ESP32-S3 Audio Active • Speak into INMP441 mic";
+      if (recordStatus && !isProcessingBackend && currentAudioMode === "esp32" && (_lastSyncedPhase === "" || _lastSyncedPhase === "idle")) {
+        recordStatus.textContent = "🟢 ESP32-S3 Audio Active • Say 'Hey Mizo' or click 🎤 Voice";
       }
     } else {
       if (dotEl) dotEl.textContent = "🔴";
@@ -4585,34 +4844,7 @@ async function checkESP32HardwareStatus() {
     }
   }
 
-  // Synchronize Face State with backend voice_state
-  try {
-    const vRes = await fetch("/api/v1/esp32/voice_state");
-    if (vRes.ok) {
-      const vData = await vRes.json();
-      if (typeof vData.onboarding_active === "boolean") {
-        isStudentOnboardingComplete = !vData.onboarding_active;
-      }
-      if (!isProcessingBackend && !isRecording && !isMizoSpeaking && currentVoiceState !== VoiceState.CAPTURING && currentVoiceState !== VoiceState.PROCESSING && currentVoiceState !== VoiceState.SPEAKING) {
-        const bState = vData.voice_state;
-        if (bState === "SPEAKING") {
-          updateMizoFace("speaking");
-        } else if (bState === "PROCESSING" || bState === "PROCESSING_ASSESSMENT") {
-          updateMizoFace("thinking");
-        } else if (bState === "ACTIVE_LISTENING" || bState === "CAPTURING" || bState === "WAKE_DETECTED") {
-          updateMizoFace("listening");
-        } else if (bState === "ERROR_RECOVERY") {
-          updateMizoFace("error");
-        } else if (vData.onboarding_active) {
-          updateMizoFace("onboarding");
-        } else {
-          updateMizoFace("idle");
-        }
-      }
-    }
-  } catch (e) {
-    // Silent catch for background state sync
-  }
+  // Hardware status check complete; live face/mic sync runs in syncLiveVoiceStateFromBackend() (500ms)
 }
 
 // -------------------------------------------------------------

@@ -10,7 +10,7 @@ import logging
 from pathlib import Path
 from typing import Optional, Dict, Any, Tuple, List
 from contextlib import contextmanager
-from fastapi import APIRouter, UploadFile, File, Form, Header, HTTPException, Query, Response, Request, Depends
+from fastapi import APIRouter, BackgroundTasks, UploadFile, File, Form, Header, HTTPException, Query, Response, Request, Depends
 from fastapi.responses import FileResponse, JSONResponse
 
 logger = logging.getLogger("mizo.esp32")
@@ -241,8 +241,95 @@ def verify_device(
 _esp32_hardware_state = {
     "last_seen_timestamp": None,
     "last_ip": None,
-    "last_activity": None
+    "last_activity": None,
+    "stop_seq": 0,
+    "wake_seq": 0,
+    "listen_seq": 0,
+    "turn_seq": 0,
+    "hw_phase": "idle",
+    "hw_phase_updated_at": 0.0,
+    "last_stop_timestamp": None,
 }
+
+_VALID_HW_PHASES = {"idle", "snoozed", "listening", "thinking", "speaking"}
+
+_SNOOZE_VOICE_STATES = (
+    VoiceState.WAKE_LISTENING,
+    VoiceState.STANDBY,
+    VoiceState.SLEEP,
+    VoiceState.SNOOZED,
+    VoiceState.PAUSED,
+    VoiceState.WAKE_ONLY,
+)
+
+
+def _is_voice_snoozed() -> bool:
+    return voice_manager.state in _SNOOZE_VOICE_STATES
+
+
+def _set_hw_phase(phase: str) -> None:
+    clean = (phase or "").strip().lower()
+    if clean in _VALID_HW_PHASES:
+        _esp32_hardware_state["hw_phase"] = clean
+        _esp32_hardware_state["hw_phase_updated_at"] = time.time()
+
+
+def _get_effective_hw_phase() -> str:
+    """Computes the real-time live interaction phase for dashboard display & mic sync."""
+    now = time.time()
+    raw_phase = str(_esp32_hardware_state.get("hw_phase") or "idle")
+    age = now - float(_esp32_hardware_state.get("hw_phase_updated_at") or 0.0)
+
+    if voice_manager.state == VoiceState.SPEAKING or (raw_phase == "speaking" and age < 15.0):
+        return "speaking"
+    if voice_manager.state in (VoiceState.PROCESSING, VoiceState.PROCESSING_ASSESSMENT) or (raw_phase == "thinking" and age < 25.0):
+        return "thinking"
+    if raw_phase == "listening" and age < 10.0:
+        return "listening"
+    if _is_voice_snoozed() or raw_phase == "snoozed":
+        return "snoozed"
+    return "idle"
+
+
+def _trigger_esp32_stop(reason: str = "stop_command") -> int:
+    """Stops active playback/turns, moves voice state to STANDBY/snooze, and bumps stop_seq."""
+    voice_manager.handle_stop_command()
+    _esp32_hardware_state["stop_seq"] = int(_esp32_hardware_state.get("stop_seq", 0)) + 1
+    _esp32_hardware_state["last_stop_timestamp"] = time.time()
+    _set_hw_phase("snoozed")
+    logger.info(f"[Voice Control] Stop/Snooze triggered ({reason}), stop_seq={_esp32_hardware_state['stop_seq']}")
+    return _esp32_hardware_state["stop_seq"]
+
+
+def _trigger_esp32_wake() -> int:
+    """Signals connected ESP32 hardware to wake from snooze mode."""
+    _esp32_hardware_state["wake_seq"] = int(_esp32_hardware_state.get("wake_seq", 0)) + 1
+    return _esp32_hardware_state["wake_seq"]
+
+
+def _trigger_esp32_listen() -> int:
+    """Signals connected ESP32 hardware to immediately start capturing from INMP441."""
+    _esp32_hardware_state["listen_seq"] = int(_esp32_hardware_state.get("listen_seq", 0)) + 1
+    _set_hw_phase("listening")
+    return _esp32_hardware_state["listen_seq"]
+
+
+def _stop_control_json_response(transcript: str, stop_seq: int) -> JSONResponse:
+    """Returns deterministic no-audio control JSON instructing hardware/UI to enter STANDBY."""
+    return JSONResponse(
+        status_code=200,
+        content={
+            "success": True,
+            "is_control_command": True,
+            "command": "stop",
+            "transcript": transcript,
+            "reply_text": "",
+            "audio_url": None,
+            "voice_state": "STANDBY",
+            "is_snoozed": True,
+            "stop_seq": stop_seq,
+        }
+    )
 
 
 def record_esp32_activity(client_ip: Optional[str] = None, activity: str = "ping"):
@@ -254,17 +341,52 @@ def record_esp32_activity(client_ip: Optional[str] = None, activity: str = "ping
 
 
 @router.get("/ping")
-async def ping(request: Request, authenticated: bool = Depends(verify_device)):
-    """Healthcheck endpoint for ESP32 Wi-Fi heartbeat."""
+async def ping(
+    request: Request,
+    hw_phase: Optional[str] = Query(None, description="Current ESP32 hardware phase: idle|snoozed|listening|thinking|speaking"),
+    authenticated: bool = Depends(verify_device),
+):
+    """Healthcheck and control-state polling endpoint for ESP32 Wi-Fi heartbeat."""
     client_ip = request.client.host if request.client else None
     record_esp32_activity(client_ip, "heartbeat")
+    if hw_phase is not None:
+        _set_hw_phase(hw_phase)
     return {
         "status": "online",
         "server": settings.APP_NAME,
         "version": "3.0.0",
         "hardware_input": "INMP441 Microphone (I2S)",
         "hardware_output": "MAX98357A Speaker DAC (I2S)",
-        "laptop_fallback": False
+        "laptop_fallback": False,
+        "voice_state": voice_manager.state.value,
+        "hw_phase": _get_effective_hw_phase(),
+        "is_snoozed": _is_voice_snoozed(),
+        "stop_seq": int(_esp32_hardware_state.get("stop_seq", 0)),
+        "wake_seq": int(_esp32_hardware_state.get("wake_seq", 0)),
+        "listen_seq": int(_esp32_hardware_state.get("listen_seq", 0)),
+        "turn_seq": int(_esp32_hardware_state.get("turn_seq", 0)),
+    }
+
+
+@router.post("/stop")
+@router.post("/snooze")
+async def stop_and_snooze_mizo(
+    request: Request,
+    authenticated: bool = Depends(verify_admin_access),
+):
+    """
+    Immediately stops any ongoing Mizo speech/turn and transitions both the backend
+    voice state and ESP32-S3 hardware into SNOOZED / STANDBY mode.
+    """
+    stop_seq = _trigger_esp32_stop("dashboard_stop_button")
+    return {
+        "success": True,
+        "is_control_command": True,
+        "command": "stop",
+        "voice_state": "STANDBY",
+        "is_snoozed": True,
+        "stop_seq": stop_seq,
+        "wake_seq": int(_esp32_hardware_state.get("wake_seq", 0)),
     }
 
 
@@ -378,6 +500,9 @@ async def get_voice_state():
     return {
         "success": True,
         "voice_state": voice_manager.state.value,
+        "hw_phase": _get_effective_hw_phase(),
+        "is_snoozed": _is_voice_snoozed(),
+        "turn_seq": int(_esp32_hardware_state.get("turn_seq", 0)),
         "microphone_active": voice_manager.microphone_active,
         "manual_activation_active": voice_manager.is_manual_activation_active(),
         "hardware_test_mode": getattr(settings, "HARDWARE_TEST_MODE", False),
@@ -418,7 +543,7 @@ async def manual_voice_activate(
         action = "deactivate" if voice_manager.is_manual_activation_active() else "activate"
 
     if action == "deactivate":
-        voice_manager.deactivate_manual_mode("user_manual_deactivate")
+        _trigger_esp32_stop("user_manual_deactivate")
         return ESP32ManualActivateResponse(
             success=True,
             active=False,
@@ -428,12 +553,19 @@ async def manual_voice_activate(
         )
 
     voice_manager.activate_manual_mode(timeout_seconds=timeout)
+    _trigger_esp32_wake()
+    listen_seq = int(_esp32_hardware_state.get("listen_seq", 0))
+    if req and getattr(req, "trigger_capture", False):
+        listen_seq = _trigger_esp32_listen()
+    else:
+        _set_hw_phase("idle")
     return ESP32ManualActivateResponse(
         success=True,
         active=True,
         voice_state=voice_manager.state.value,
         message="Manual voice activation enabled. Speak into the INMP441 microphone (wake word not required).",
-        timeout_seconds=timeout
+        timeout_seconds=timeout,
+        listen_seq=listen_seq,
     )
 
 
@@ -459,6 +591,7 @@ async def handle_esp32_start_button(
     start_info = handle_device_start_or_reset(student_id=student_id)
     if start_info["status"] == "primary_student_missing":
         raise HTTPException(status_code=503, detail="Primary student profile (Student #1) is missing")
+    _trigger_esp32_wake()
     student = start_info["student"]
     session = start_info["session"]
     session_id = session["session_id"]
@@ -542,6 +675,29 @@ async def esp32_audio_status():
     }
 
 
+def _calc_pcm16_metrics(raw_bytes: bytes) -> Optional[Tuple[int, float, float]]:
+    """Compute (peak, rms, dbfs) for signed 16-bit little-endian PCM via numpy with struct fallback."""
+    sample_count = len(raw_bytes) // 2
+    if sample_count <= 0:
+        return None
+    step = max(1, sample_count // 16000)
+    try:
+        import numpy as np
+        arr = np.frombuffer(raw_bytes, dtype="<i2")[::step].astype(np.float32)
+        if arr.size == 0:
+            return None
+        peak = int(np.max(np.abs(arr)))
+        rms = float(np.sqrt(np.mean(arr * arr)))
+    except Exception:
+        samples = struct.unpack(f"<{sample_count}h", raw_bytes)[::step]
+        if not samples:
+            return None
+        peak = max(abs(s) for s in samples)
+        rms = math.sqrt(sum(s * s for s in samples) / len(samples))
+    dbfs = 20.0 * math.log10(rms / 32768.0) if rms > 0 else -99.0
+    return peak, rms, dbfs
+
+
 def _analyze_audio_signal(audio_bytes: bytes) -> Dict[str, Any]:
     """
     Non-destructive diagnostic analyzer for incoming audio from ESP32 INMP441:
@@ -563,6 +719,7 @@ def _analyze_audio_signal(audio_bytes: bytes) -> Dict[str, Any]:
     if not audio_bytes:
         return info
 
+    raw_pcm = b""
     if audio_bytes.startswith(b"RIFF") and len(audio_bytes) >= 44:
         try:
             with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
@@ -573,45 +730,28 @@ def _analyze_audio_signal(audio_bytes: bytes) -> Dict[str, Any]:
                 info["sample_rate"] = wf.getframerate()
                 nframes = wf.getnframes()
                 info["duration_seconds"] = nframes / float(info["sample_rate"]) if info["sample_rate"] > 0 else 0.0
-
-                raw_frames = wf.readframes(nframes)
-                if sample_width == 2 and raw_frames:
-                    sample_count = len(raw_frames) // 2
-                    step = max(1, sample_count // 16000)
-                    samples = struct.unpack(f"<{sample_count}h", raw_frames)[::step]
-                    if samples:
-                        peak = max(abs(s) for s in samples)
-                        sum_sq = sum(s * s for s in samples)
-                        rms = math.sqrt(sum_sq / len(samples))
-                        dbfs = 20 * math.log10(rms / 32768.0) if rms > 0 else -99.0
-                        info["peak"] = peak
-                        info["rms"] = round(rms, 2)
-                        info["dbfs"] = round(dbfs, 1)
-                        info["is_silent"] = (rms < 120.0 and peak < 350)
+                if sample_width == 2:
+                    raw_pcm = wf.readframes(nframes)
         except Exception as e:
             info["format"] = f"wav_parse_error: {e}"
-    else:
-        if len(audio_bytes) % 2 == 0:
-            sample_count = len(audio_bytes) // 2
-            step = max(1, sample_count // 16000)
-            try:
-                samples = struct.unpack(f"<{sample_count}h", audio_bytes)[::step]
-                if samples:
-                    peak = max(abs(s) for s in samples)
-                    sum_sq = sum(s * s for s in samples)
-                    rms = math.sqrt(sum_sq / len(samples))
-                    dbfs = 20 * math.log10(rms / 32768.0) if rms > 0 else -99.0
-                    info["format"] = "raw_pcm_16bit"
-                    info["channels"] = 1
-                    info["sample_rate"] = 16000
-                    info["bit_depth"] = 16
-                    info["duration_seconds"] = sample_count / 16000.0
-                    info["peak"] = peak
-                    info["rms"] = round(rms, 2)
-                    info["dbfs"] = round(dbfs, 1)
-                    info["is_silent"] = (rms < 120.0 and peak < 350)
-            except Exception:
-                pass
+            return info
+    elif len(audio_bytes) % 2 == 0:
+        sample_count = len(audio_bytes) // 2
+        info["format"] = "raw_pcm_16bit"
+        info["channels"] = 1
+        info["sample_rate"] = 16000
+        info["bit_depth"] = 16
+        info["duration_seconds"] = sample_count / 16000.0
+        raw_pcm = audio_bytes
+
+    if raw_pcm:
+        metrics = _calc_pcm16_metrics(raw_pcm)
+        if metrics is not None:
+            peak, rms, dbfs = metrics
+            info["peak"] = peak
+            info["rms"] = round(rms, 2)
+            info["dbfs"] = round(dbfs, 1)
+            info["is_silent"] = (rms < 120.0 and peak < 350)
 
     return info
 
@@ -619,6 +759,7 @@ def _analyze_audio_signal(audio_bytes: bytes) -> Dict[str, Any]:
 @router.post("/audio")
 async def process_esp32_audio(
     request: Request,
+    background_tasks: BackgroundTasks,
     audio: UploadFile = File(...),
     student_id: int = Form(1),
     session_id: Optional[str] = Form(None),
@@ -642,7 +783,8 @@ async def process_esp32_audio(
             mode=mode,
             format=format,
             test_mode=test_mode,
-            is_laptop=False
+            is_laptop=False,
+            background_tasks=background_tasks,
         )
     finally:
         voice_manager.end_turn()
@@ -651,6 +793,7 @@ async def process_esp32_audio(
 @router.post("/audio/laptop")
 async def process_esp32_laptop_audio(
     request: Request,
+    background_tasks: BackgroundTasks,
     audio: UploadFile = File(...),
     student_id: int = Form(1),
     session_id: Optional[str] = Form(None),
@@ -674,7 +817,8 @@ async def process_esp32_laptop_audio(
             mode=mode,
             format=format,
             test_mode=test_mode,
-            is_laptop=True
+            is_laptop=True,
+            background_tasks=background_tasks,
         )
     finally:
         voice_manager.end_turn()
@@ -688,7 +832,8 @@ async def _process_esp32_audio_core(
     mode: Optional[str] = None,
     format: str = "json",
     test_mode: Optional[bool] = None,
-    is_laptop: bool = False
+    is_laptop: bool = False,
+    background_tasks: Optional[BackgroundTasks] = None,
 ):
     client_ip = request.client.host if (request and request.client) else None
     if not is_laptop:
@@ -726,6 +871,7 @@ async def _process_esp32_audio_core(
             is_laptop=is_laptop,
             t_turn_start=t_turn_start,
             turn_id=turn_id,
+            background_tasks=background_tasks,
         )
     finally:
         if hasattr(latency_tracker, "finish_turn_if_active"):
@@ -743,18 +889,21 @@ async def _execute_esp32_audio_core(
     is_laptop: bool = False,
     t_turn_start: float = 0.0,
     turn_id: str = "",
+    background_tasks: Optional[BackgroundTasks] = None,
 ):
     if not t_turn_start:
         t_turn_start = time.perf_counter()
     if not turn_id:
         turn_id = f"aud_{uuid.uuid4().hex[:8]}"
     client_ip = request.client.host if (request and request.client) else None
+    turn_stop_seq = int(_esp32_hardware_state.get("stop_seq", 0))
 
     audio_bytes = await audio.read()
     if len(audio_bytes) > 15 * 1024 * 1024:
         latency_tracker.finish_turn(turn_id, total_e2e_ms=(time.perf_counter() - t_turn_start) * 1000.0)
         raise HTTPException(status_code=413, detail="Audio file exceeds 15MB limit")
 
+    diag: Dict[str, Any] = {"is_silent": False}
     if not is_laptop:
         # Diagnostic analysis of physical audio signal from INMP441
         diag = _analyze_audio_signal(audio_bytes)
@@ -788,6 +937,8 @@ async def _execute_esp32_audio_core(
     transcript = ""
     measured_duration_seconds = 0.0
     stt_metadata = {}
+    stt_failed = False
+    hallucination_rejected = False
     t_stt_ms = 0.0
     try:
         # 2. Transcribe Audio using real STT with metadata
@@ -797,15 +948,19 @@ async def _execute_esp32_audio_core(
         latency_tracker.record_stage(turn_id, "stt_ms", t_stt_ms)
         transcript = stt_res.get("text", "")
         measured_duration_seconds = float(stt_res.get("duration_seconds") or 0.0)
+        hallucination_rejected = bool(stt_res.get("hallucination_rejected", False))
         stt_metadata = {
             "duration_seconds": measured_duration_seconds,
             "segments": stt_res.get("segments", []),
             "words": stt_res.get("words", []),
-            "language": stt_res.get("language")
+            "language": stt_res.get("language"),
+            "avg_logprob": stt_res.get("avg_logprob"),
+            "no_speech_prob": stt_res.get("no_speech_prob"),
         }
     except Exception as e:
         print(f"[STT Error] Transcription failed: {e}")
         transcript = ""
+        stt_failed = True
     finally:
         if temp_in_path.exists():
             try:
@@ -827,19 +982,8 @@ async def _execute_esp32_audio_core(
     # 4. Check for "Stop Mizo" control command (Deterministic Tier 0)
     # Stop command must interrupt Mizo promptly, halt playback, and NEVER return audio.
     if clean_transcript and (cmd_intent == "STOP" or is_stop_command(clean_transcript)):
-        voice_manager.handle_stop_command()
-        return JSONResponse(
-            status_code=200,
-            content={
-                "success": True,
-                "is_control_command": True,
-                "command": "stop",
-                "transcript": transcript,
-                "reply_text": "",
-                "audio_url": None,
-                "voice_state": "STANDBY"
-            }
-        )
+        stop_seq = _trigger_esp32_stop("voice_stop_command")
+        return _stop_control_json_response(transcript, stop_seq)
 
     # 5. Check student & onboarding status
     resolved_student = (get_student(int(student_id)) if student_id else None) or _require_primary_student()
@@ -903,11 +1047,13 @@ async def _execute_esp32_audio_core(
         voice_manager.log("Wake word detected")
         voice_manager.log("Waking assistant")
         voice_manager.transition_to(VoiceState.ACTIVE_LISTENING, "wake_word_detected")
+        _trigger_esp32_wake()
 
         print(f"[WAKE_DIAG] State before: {state_before} | Transcript: '{transcript.strip()}' | Wake match: True | Reason: Valid wake phrase recognized | State after: {voice_manager.state.value}", flush=True)
 
         if trailing_speech:
             clean_transcript = trailing_speech
+            _set_hw_phase("thinking")
             voice_manager.transition_to(VoiceState.ONBOARDING if onboarding_active else VoiceState.ACTIVE_CONVERSATION, "wake_with_speech")
         else:
             voice_manager.log("Listening for user request")
@@ -934,7 +1080,9 @@ async def _execute_esp32_audio_core(
             audio_url, wav_path = await tts_service.synthesize_to_file(reply_msg)
             voice_manager.handle_speaking_start()
             voice_manager.handle_speaking_ended()
+            _esp32_hardware_state["turn_seq"] = int(_esp32_hardware_state.get("turn_seq", 0)) + 1
             if format == "audio":
+                _set_hw_phase("speaking")
                 return FileResponse(
                     path=wav_path,
                     media_type="audio/wav",
@@ -964,16 +1112,20 @@ async def _execute_esp32_audio_core(
 
     # Handle silence or missing speech in active mode (do NOT reset inactivity timer on silence/empty input)
     if not clean_transcript or clean_transcript in ["[Speech Recognition Error]", ""]:
-        if is_laptop:
-            return {
-                "success": True,
-                "ignored": True,
-                "transcript": "",
-                "reply_text": "",
-                "audio_url": None,
-                "voice_state": voice_manager.state.value,
-                "detail": "No audible speech detected on laptop audio."
-            }
+        if is_laptop or (format == "audio" and not stt_failed and (hallucination_rejected or diag.get("is_silent"))):
+            _set_hw_phase("snoozed" if _is_voice_snoozed() else "idle")
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "success": True,
+                    "ignored": True,
+                    "transcript": "",
+                    "reply_text": "",
+                    "audio_url": None,
+                    "voice_state": voice_manager.state.value,
+                    "detail": "Silence or background noise hallucination ignored."
+                }
+            )
         if onboarding_active:
             retry_msg = "I couldn't hear that clearly. Could you say that again?"
             audio_url, wav_path = await tts_service.synthesize_to_file(retry_msg)
@@ -1083,18 +1235,8 @@ async def _execute_esp32_audio_core(
     elif voice_manager.state == VoiceState.SPEAKING:
         voice_manager.handle_barge_in(clean_transcript)
         if cmd_intent == "STOP" or is_stop_command(clean_transcript):
-            return JSONResponse(
-                status_code=200,
-                content={
-                    "success": True,
-                    "is_control_command": True,
-                    "command": "stop",
-                    "transcript": transcript,
-                    "reply_text": "",
-                    "audio_url": None,
-                    "voice_state": "STANDBY"
-                }
-            )
+            stop_seq = _trigger_esp32_stop("barge_in_stop_command")
+            return _stop_control_json_response(transcript, stop_seq)
     else:
         is_wake, trailing_speech = is_wake_word(clean_transcript, log_debug=False)
         if is_wake:
@@ -1119,6 +1261,7 @@ async def _execute_esp32_audio_core(
                 }
 
     # 7. Identity & Name Commands (Interception before regular dialogue)
+    _set_hw_phase("thinking")
     active_session = resolve_prototype_session(session_id, default_mode=mode or "coach")
     if not active_session:
         raise HTTPException(status_code=503, detail="No active session is available for Student #1")
@@ -1243,7 +1386,9 @@ async def _execute_esp32_audio_core(
             from app.db.database import reset_current_session
             reset_current_session(student_id=student_id, session_id=curr_session_id)
         elif action == "stop":
-            voice_manager.handle_stop_command()
+            stop_seq = _trigger_esp32_stop("tier0_stop_command")
+            latency_tracker.finish_turn(turn_id, total_e2e_ms=(time.perf_counter() - t_turn_start) * 1000.0)
+            return _stop_control_json_response(transcript, stop_seq)
 
         voice_manager.handle_speaking_start()
         t_tts_0 = time.perf_counter()
@@ -1631,15 +1776,27 @@ async def _execute_esp32_audio_core(
                     reply_text = "I am currently unable to reach my AI service. Please check your network and API settings."
                     provider_used = "error"
 
-        personalization_service.record_interaction_metrics(
-            student_id=student_id,
-            session_id=curr_session_id,
-            grammar_errors=grammar_errors,
-            vocab_suggestions=vocab_suggestions,
-            fluency_score=fluency_score,
-            pacing_score=pacing_score,
-            confidence_score=confidence_score
-        )
+        if format == "audio" and background_tasks is not None:
+            background_tasks.add_task(
+                personalization_service.record_interaction_metrics,
+                student_id=student_id,
+                session_id=curr_session_id,
+                grammar_errors=grammar_errors,
+                vocab_suggestions=vocab_suggestions,
+                fluency_score=fluency_score,
+                pacing_score=pacing_score,
+                confidence_score=confidence_score,
+            )
+        else:
+            personalization_service.record_interaction_metrics(
+                student_id=student_id,
+                session_id=curr_session_id,
+                grammar_errors=grammar_errors,
+                vocab_suggestions=vocab_suggestions,
+                fluency_score=fluency_score,
+                pacing_score=pacing_score,
+                confidence_score=confidence_score
+            )
         next_step = "completed"
 
     if is_hw_test:
@@ -1648,6 +1805,11 @@ async def _execute_esp32_audio_core(
     latency_tracker.record_stage(turn_id, "llm_total_ms", latency_ms)
     ttft_val = getattr(llm_res, "ttft_ms", 0.0) if 'llm_res' in locals() and hasattr(llm_res, "ttft_ms") else round(latency_ms * 0.45, 2)
     latency_tracker.record_stage(turn_id, "llm_ttft_ms", ttft_val)
+
+    # Abort cleanly if user clicked "Mizo Stop" or issued a stop command while this turn was processing
+    if int(_esp32_hardware_state.get("stop_seq", 0)) != turn_stop_seq:
+        latency_tracker.finish_turn(turn_id, total_e2e_ms=(time.perf_counter() - t_turn_start) * 1000.0)
+        return _stop_control_json_response(transcript, int(_esp32_hardware_state.get("stop_seq", 0)))
 
     # Synthesize Speech (16kHz Mono WAV for MAX98357A)
     voice_manager.handle_speaking_start()
@@ -1661,57 +1823,67 @@ async def _execute_esp32_audio_core(
     latency_tracker.record_stage(turn_id, "tts_ms", t_tts_ms)
     voice_manager.handle_speaking_ended()
 
+    if int(_esp32_hardware_state.get("stop_seq", 0)) != turn_stop_seq:
+        latency_tracker.finish_turn(turn_id, total_e2e_ms=(time.perf_counter() - t_turn_start) * 1000.0)
+        return _stop_control_json_response(transcript, int(_esp32_hardware_state.get("stop_seq", 0)))
+
     if is_hw_test:
         print(f"[HARDWARE_TEST] Stage 4/4: Response audio returned ({wav_path}, format={format})\n", flush=True)
 
-    if not onboarding_active and voice_manager.state != VoiceState.READY:
+    if not onboarding_active and voice_manager.state != VoiceState.READY and not _is_voice_snoozed():
         voice_manager.transition_to(VoiceState.READY, "turn_complete")
 
-    # Log to conversations database with rapid retry deduplication
-    recent_msgs = get_conversation_history(student_id=student_id, session_id=curr_session_id, limit=2)
-    is_dup = False
-    if recent_msgs:
-        for prev in reversed(recent_msgs):
-            if prev.get("role") == "user" and prev.get("content", "").strip() == clean_transcript:
-                is_dup = True
-                break
+    def _persist_turn_messages() -> None:
+        recent_msgs = get_conversation_history(student_id=student_id, session_id=curr_session_id, limit=2)
+        is_dup = False
+        if recent_msgs:
+            for prev in reversed(recent_msgs):
+                if prev.get("role") == "user" and prev.get("content", "").strip() == clean_transcript:
+                    is_dup = True
+                    break
 
-    if not is_dup:
-        add_conversation_message(
-            student_id=student_id,
-            session_id=curr_session_id,
-            role="user",
-            content=clean_transcript,
-            grammar_errors=grammar_errors,
-            vocabulary_suggestions=vocab_suggestions,
-            fluency_score=fluency_score,
-            pacing_score=pacing_score,
-            confidence_score=confidence_score,
-            learning_mode="coach" if onboarding_active else detected_mode,
-            onboarding_state=current_step if onboarding_active else None,
-            provider_used=provider_used,
-            is_fallback=is_fallback,
-            latency_ms=latency_ms
-        )
-        add_conversation_message(
-            student_id=student_id,
-            session_id=curr_session_id,
-            role="assistant",
-            content=reply_text,
-            audio_path=audio_url,
-            learning_mode="coach" if onboarding_active else detected_mode,
-            onboarding_state=next_step if onboarding_active else None,
-            provider_used=provider_used,
-            is_fallback=is_fallback,
-            latency_ms=latency_ms
-        )
-        if is_hw_test:
-            print(f"[HARDWARE_TEST] Persisted conversation messages for student_id={student_id}, session_id='{curr_session_id}'", flush=True)
-    else:
-        if is_hw_test:
-            print(f"[HARDWARE_TEST] Duplicate turn detected for student_id={student_id}, session_id='{curr_session_id}'. Skipped saving duplicate.", flush=True)
+        if not is_dup:
+            add_conversation_message(
+                student_id=student_id,
+                session_id=curr_session_id,
+                role="user",
+                content=clean_transcript,
+                grammar_errors=grammar_errors,
+                vocabulary_suggestions=vocab_suggestions,
+                fluency_score=fluency_score,
+                pacing_score=pacing_score,
+                confidence_score=confidence_score,
+                learning_mode="coach" if onboarding_active else detected_mode,
+                onboarding_state=current_step if onboarding_active else None,
+                provider_used=provider_used,
+                is_fallback=is_fallback,
+                latency_ms=latency_ms
+            )
+            add_conversation_message(
+                student_id=student_id,
+                session_id=curr_session_id,
+                role="assistant",
+                content=reply_text,
+                audio_path=audio_url,
+                learning_mode="coach" if onboarding_active else detected_mode,
+                onboarding_state=next_step if onboarding_active else None,
+                provider_used=provider_used,
+                is_fallback=is_fallback,
+                latency_ms=latency_ms
+            )
+            if is_hw_test:
+                print(f"[HARDWARE_TEST] Persisted conversation messages for student_id={student_id}, session_id='{curr_session_id}'", flush=True)
+        else:
+            if is_hw_test:
+                print(f"[HARDWARE_TEST] Duplicate turn detected for student_id={student_id}, session_id='{curr_session_id}'. Skipped saving duplicate.", flush=True)
 
     if format == "audio":
+        if background_tasks is not None:
+            background_tasks.add_task(_persist_turn_messages)
+        else:
+            _persist_turn_messages()
+        _esp32_hardware_state["turn_seq"] = int(_esp32_hardware_state.get("turn_seq", 0)) + 1
+        _set_hw_phase("speaking")
         t_total_ms = (time.perf_counter() - t_turn_start) * 1000.0
         latency_tracker.finish_turn(turn_id, total_e2e_ms=t_total_ms)
         headers = {
@@ -1726,6 +1898,8 @@ async def _execute_esp32_audio_core(
             fallback_path = settings.AUDIO_CACHE_DIR / fallback_filename
             tts_service._generate_fallback_wav(fallback_path, reply_text)
             return FileResponse(path=str(fallback_path), media_type="audio/wav", filename="reply.wav", headers=headers)
+
+    _persist_turn_messages()
 
     latest_student = get_student(student_id) or {}
     updated_session = get_session_by_id(curr_session_id) or {}
@@ -2105,7 +2279,9 @@ async def _execute_esp32_chat_core(req: ESP32ChatRequest, t_turn_start: float = 
             from app.db.database import reset_current_session
             reset_current_session(student_id=student_id, session_id=curr_session_id)
         elif action == "stop":
-            voice_manager.handle_stop_command()
+            stop_seq = _trigger_esp32_stop("tier0_stop_command")
+            latency_tracker.finish_turn(turn_id, total_e2e_ms=(time.perf_counter() - t_turn_start) * 1000.0)
+            return _stop_control_json_response(transcript, stop_seq)
 
         voice_manager.handle_speaking_start()
         t_tts_0 = time.perf_counter()

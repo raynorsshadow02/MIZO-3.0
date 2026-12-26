@@ -418,6 +418,7 @@ bool sendAudioAndProcessResponse(size_t pcm_samples, bool in_standby) {
         recoverFromProcessing(in_standby, "http_connect_failed");
         return false;
     }
+    client.setNoDelay(true);
 
     String boundary = "----MizoESP32Boundary" + String(millis());
     byte wavHeader[44];
@@ -444,7 +445,7 @@ bool sendAudioAndProcessResponse(size_t pcm_samples, bool in_standby) {
 
     size_t offset = 0;
     while (offset < pcm_bytes) {
-        size_t chunk = min((size_t)1024, pcm_bytes - offset);
+        size_t chunk = min((size_t)4096, pcm_bytes - offset);
         client.write(record_buffer + offset, chunk);
         offset += chunk;
     }
@@ -681,8 +682,8 @@ bool sendAudioAndProcessResponse(size_t pcm_samples, bool in_standby) {
     // Flush any leftover DMA samples before starting playback to eliminate startup pop
     i2s_zero_dma_buffer(I2S_SPK_PORT);
 
-    // Pre-buffer up to 12288 bytes (~384ms @ 16kHz mono), releasing early if entire small WAV is smaller
-    size_t targetPrebuffer = 12288;
+    // Pre-buffer up to 6144 bytes (~192ms @ 16kHz mono), releasing early if entire small WAV is smaller
+    size_t targetPrebuffer = 6144;
     if (wavDataSize > 0 && wavDataSize < targetPrebuffer) {
         targetPrebuffer = wavDataSize;
     }

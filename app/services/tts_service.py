@@ -92,6 +92,8 @@ def _get_dsp_coeffs(sample_rate: int = 16000):
 class TTSService:
     """Text-to-Speech service using Edge-TTS with 16kHz 16-bit Mono WAV output for ESP32 and browser."""
 
+    _cache_write_count: int = 0
+
     @staticmethod
     def _create_wav_header(sample_rate: int = 16000, bits_per_sample: int = 16, channels: int = 1, data_size: int = 0) -> bytes:
         """Create standard 44-byte RIFF WAV header."""
@@ -172,7 +174,9 @@ class TTSService:
                     tmp_cache = cached_static_path.with_suffix(".wav.tmp")
                     shutil.copy2(output_path, tmp_cache)
                     os.replace(tmp_cache, cached_static_path)
-                    cls._prune_audio_cache()
+                    cls._cache_write_count += 1
+                    if cls._cache_write_count % 20 == 1:
+                        cls._prune_audio_cache()
                 except Exception:
                     pass
 
@@ -469,8 +473,12 @@ class TTSService:
 
     @classmethod
     def warmup(cls):
-        """Pre-computes DSP filter coefficients and warms scientific libraries."""
+        """Pre-computes DSP filter coefficients and pre-imports heavy audio libraries (av, numpy, scipy)."""
         try:
+            import av  # noqa: F401 - avoids ~850ms cold import spike on first voice turn
+            import numpy as np  # noqa: F401
+            import scipy.signal as signal  # noqa: F401
+            from scipy.ndimage import maximum_filter1d  # noqa: F401
             _get_dsp_coeffs(settings.AUDIO_SAMPLE_RATE)
         except Exception:
             pass

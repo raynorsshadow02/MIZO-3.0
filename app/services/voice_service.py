@@ -275,10 +275,15 @@ def is_stop_command(text: str, custom_variants: Optional[List[str]] = None) -> b
         if norm.startswith(phrase):
             return True
 
-    # Single word "stop"
+    # Single word "stop" / "snooze" or short phrase pairing Mizo variant with stop/sleep
     words = norm.split()
     if len(words) == 1 and words[0] in ["stop", "snooze"]:
         return True
+    if len(words) <= 5:
+        has_stop_word = any(w in ("stop", "snooze", "sleep") for w in words)
+        has_mizo_word = any(is_mizo_word(w)[0] for w in words)
+        if has_stop_word and has_mizo_word:
+            return True
     if len(words) >= 2 and words[0] == "stop":
         two_words = f"{words[0]} {words[1]}"
         for target in ["stop mizo", "stop meeso", "stop mikaza"]:

@@ -481,6 +481,7 @@ class ESP32StartResponse(BaseModel):
 class ESP32ManualActivateRequest(BaseModel):
     action: Optional[str] = "activate"  # "activate", "deactivate", "toggle"
     timeout_seconds: Optional[float] = 30.0
+    trigger_capture: Optional[bool] = False
 
 
 class ESP32ManualActivateResponse(BaseModel):
@@ -489,6 +490,7 @@ class ESP32ManualActivateResponse(BaseModel):
     voice_state: str
     message: str
     timeout_seconds: float
+    listen_seq: int = 0
 
 
 # -------------------------------------------------------------

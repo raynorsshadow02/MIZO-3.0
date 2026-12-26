@@ -41,11 +41,14 @@ async def lifespan(app: FastAPI):
     voice_manager.start_wake_listener()
     tts_service.warmup()
 
-    # Perform background connectivity check at startup
+    # Perform background connectivity check & warm STT TLS pool at startup
     async def run_startup_check():
         try:
             print("[Mizo 3.0] Verifying configured AI providers...")
-            statuses = await llm_service.verify_all_providers()
+            statuses, _ = await asyncio.gather(
+                llm_service.verify_all_providers(),
+                stt_service.warmup(),
+            )
             for s in statuses:
                 st = (s.get("status") or "").lower()
                 status_icon = "✓" if st in ("connected", "ready") else ("-" if st == "not_configured" else "⚠️" if st == "degraded" else "✗")

@@ -38,6 +38,12 @@ def _ensure_column(cursor: sqlite3.Cursor, table: str, column: str, col_type: st
 def init_db():
     """Create tables if they do not exist and ensure columns exist."""
     conn = get_connection()
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA busy_timeout = 5000")
+    except Exception:
+        pass
     cursor = conn.cursor()
 
     # 1. System Settings
@@ -826,6 +832,11 @@ def update_db_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
 
     # Invalidate the in-process cache so next read comes fresh from DB
     _invalidate_db_settings_cache()
+    try:
+        from app.services.llm_service import invalidate_provider_cooldowns
+        invalidate_provider_cooldowns()
+    except Exception:
+        pass
 
     # Dynamic reload: immediately update in-memory settings from authoritative DB
     current_settings = get_db_settings()

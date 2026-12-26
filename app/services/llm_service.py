@@ -23,6 +23,28 @@ _ollama_cached_base_url: Optional[str] = None
 _llm_client_loop: Optional[asyncio.AbstractEventLoop] = None
 
 _HTTP_LIMITS = httpx.Limits(max_keepalive_connections=10, max_connections=20, keepalive_expiry=30.0)
+_OLLAMA_UNREACHABLE_UNTIL: Dict[str, float] = {}
+_QWEN_COOLDOWN_UNTIL: float = 0.0
+_QWEN_COOLDOWN_REASON: str = ""
+_OLLAMA_LOCAL_CONNECT_TIMEOUT = 0.35
+_OLLAMA_OFFLINE_TTL_SECONDS = 25.0
+_QWEN_QUOTA_TTL_SECONDS = 60.0
+
+
+def _is_loopback_url(url: str) -> bool:
+    low = (url or "").lower()
+    return "localhost" in low or "127.0.0.1" in low or "[::1]" in low
+
+
+def invalidate_provider_cooldowns(provider: Optional[str] = None) -> None:
+    """Clear negative reachability/quota cooldown caches (called on config updates or manual checks)."""
+    global _QWEN_COOLDOWN_UNTIL, _QWEN_COOLDOWN_REASON
+    p = (provider or "").lower().strip()
+    if not p or p == "ollama":
+        _OLLAMA_UNREACHABLE_UNTIL.clear()
+    if not p or p in ("qwen", "openrouter"):
+        _QWEN_COOLDOWN_UNTIL = 0.0
+        _QWEN_COOLDOWN_REASON = ""
 
 
 def _ensure_llm_loop_compatibility() -> None:
@@ -89,11 +111,12 @@ def _get_ollama_client(base_url: str) -> httpx.AsyncClient:
     global _ollama_client, _ollama_cached_base_url
     _ensure_llm_loop_compatibility()
     norm_base = base_url.rstrip("/")
+    connect_t = _OLLAMA_LOCAL_CONNECT_TIMEOUT if _is_loopback_url(norm_base) else 2.5
     if _ollama_client is None or _ollama_client.is_closed or _ollama_cached_base_url != norm_base:
         _ollama_client = httpx.AsyncClient(
             base_url=norm_base,
             limits=_HTTP_LIMITS,
-            timeout=40.0
+            timeout=httpx.Timeout(40.0, connect=connect_t)
         )
         _ollama_cached_base_url = norm_base
     return _ollama_client
@@ -759,32 +782,31 @@ class LLMService:
         fallback_chain: List[str] = []
         primary_category = LLMErrorCategory.PROVIDER_ERROR
 
-        for idx, provider in enumerate(candidate_order):
-            is_fallback_attempt = (idx > 0)
+        async def _attempt_provider(provider_name: str, is_fallback_attempt: bool) -> Optional[LLMResult]:
+            nonlocal primary_category
             start_time = time.perf_counter()
-            print(f"[LLM] provider={provider}")
-
+            print(f"[LLM] provider={provider_name}")
             try:
-                if provider == "groq":
+                if provider_name == "groq":
                     res_text, model = await cls._call_groq(full_messages, db_conf, temperature, max_tokens)
-                elif provider == "openai":
+                elif provider_name == "openai":
                     res_text, model = await cls._call_openai(full_messages, db_conf, temperature, max_tokens)
-                elif provider in ["qwen", "openrouter"]:
+                elif provider_name in ["qwen", "openrouter"]:
                     res_text, model = await cls._call_qwen(full_messages, db_conf, temperature, max_tokens)
-                elif provider == "ollama":
+                elif provider_name == "ollama":
                     res_text, model = await cls._call_ollama(full_messages, db_conf, temperature, max_tokens)
                 else:
-                    continue
+                    return None
 
                 if res_text and res_text.strip():
                     clean_res = clean_llm_response(res_text)
                     if clean_res:
                         latency = round((time.perf_counter() - start_time) * 1000, 2)
                         if is_fallback_attempt:
-                            print(f"[LLM] Primary failed; successfully used fallback provider: {provider} ({model}) in {latency}ms")
+                            print(f"[LLM] Primary failed; successfully used fallback provider: {provider_name} ({model}) in {latency}ms")
                         return LLMResult(
                             text=clean_res,
-                            provider=provider,
+                            provider=provider_name,
                             model=model,
                             is_fallback=is_fallback_attempt,
                             latency_ms=latency,
@@ -792,22 +814,36 @@ class LLMService:
                             fallback_chain=fallback_chain
                         )
 
-                empty_msg = f"Empty response returned by {provider}"
+                empty_msg = f"Empty response returned by {provider_name}"
                 if not is_fallback_attempt:
                     primary_category = LLMErrorCategory.PROVIDER_ERROR
-                provider_errors[provider] = f"[{LLMErrorCategory.PROVIDER_ERROR}] {empty_msg}"
-                fallback_chain.append(f"{provider}: [{LLMErrorCategory.PROVIDER_ERROR}] {empty_msg}")
-                print(f"[LLM:{LLMErrorCategory.PROVIDER_ERROR}] Provider '{provider}' returned empty output")
-
-
+                provider_errors[provider_name] = f"[{LLMErrorCategory.PROVIDER_ERROR}] {empty_msg}"
+                fallback_chain.append(f"{provider_name}: [{LLMErrorCategory.PROVIDER_ERROR}] {empty_msg}")
+                print(f"[LLM:{LLMErrorCategory.PROVIDER_ERROR}] Provider '{provider_name}' returned empty output")
             except Exception as exc:
                 cat = classify_error(exc)
                 if not is_fallback_attempt:
                     primary_category = cat
                 safe_err = sanitize_error_message(str(exc))
-                provider_errors[provider] = f"[{cat}] {safe_err}"
-                fallback_chain.append(f"{provider}: [{cat}] {safe_err}")
-                print(f"[LLM:{cat}] Provider '{provider}' failed: {safe_err}")
+                provider_errors[provider_name] = f"[{cat}] {safe_err}"
+                fallback_chain.append(f"{provider_name}: [{cat}] {safe_err}")
+                print(f"[LLM:{cat}] Provider '{provider_name}' failed: {safe_err}")
+            return None
+
+        for idx, provider in enumerate(candidate_order):
+            res = await _attempt_provider(provider, is_fallback_attempt=(idx > 0))
+            if res is not None:
+                return res
+
+        # Emergency last-resort fallback: if every routed candidate failed (e.g. local Ollama offline
+        # AND OpenRouter free daily quota exhausted) and user's configured active_provider is ready
+        # and wasn't tried yet, honor active_provider instead of failing the user turn.
+        if not provider_override:
+            active_pref = (db_conf.get("active_provider") or "").lower().strip()
+            if active_pref and active_pref not in candidate_order and cls.get_provider_config(active_pref, db_conf).get("configured"):
+                res = await _attempt_provider(active_pref, is_fallback_attempt=True)
+                if res is not None:
+                    return res
 
         # If every configured provider in the cascade failed, raise structured LLMServiceError
         error_summary = " | ".join([f"{p}: {err}" for p, err in provider_errors.items()])
@@ -932,12 +968,17 @@ class LLMService:
 
     @classmethod
     async def _call_qwen(cls, messages: List[Dict[str, str]], conf: Dict[str, Any], temp: float, max_tok: int, timeout: float = 15.0):
+        global _QWEN_COOLDOWN_UNTIL, _QWEN_COOLDOWN_REASON
         cfg = cls.get_provider_config("qwen", conf)
         api_key = cfg["api_key"]
         model = cfg["model"]
 
         if not api_key:
             raise ValueError("Qwen / OpenRouter API key not configured")
+
+        now = time.monotonic()
+        if now < _QWEN_COOLDOWN_UNTIL and _QWEN_COOLDOWN_REASON:
+            raise RuntimeError(_QWEN_COOLDOWN_REASON)
 
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -954,6 +995,8 @@ class LLMService:
         client = _get_qwen_client()
         resp = await client.post(endpoint, headers=headers, json=payload, timeout=timeout)
         if resp.status_code == 200:
+            _QWEN_COOLDOWN_UNTIL = 0.0
+            _QWEN_COOLDOWN_REASON = ""
             data = resp.json()
             choices = data.get("choices") or []
             if choices:
@@ -962,13 +1005,21 @@ class LLMService:
                 return clean_llm_response(content), model
             return "", model
         else:
-            raise RuntimeError(f"Qwen/OpenRouter API returned HTTP {resp.status_code}: {resp.text}")
+            err_msg = f"Qwen/OpenRouter API returned HTTP {resp.status_code}: {resp.text}"
+            if resp.status_code in (401, 402, 429):
+                _QWEN_COOLDOWN_UNTIL = time.monotonic() + _QWEN_QUOTA_TTL_SECONDS
+                _QWEN_COOLDOWN_REASON = err_msg
+            raise RuntimeError(err_msg)
 
     @classmethod
     async def _call_ollama(cls, messages: List[Dict[str, str]], conf: Dict[str, Any], temp: float, max_tok: int, timeout: float = 40.0):
         cfg = cls.get_provider_config("ollama", conf)
-        base_url = cfg["base_url"]
+        base_url = cfg["base_url"].rstrip("/")
         model = cfg["model"]
+
+        now = time.monotonic()
+        if _is_loopback_url(base_url) and now < _OLLAMA_UNREACHABLE_UNTIL.get(base_url, 0.0):
+            raise httpx.ConnectError("Ollama local service offline (cached fast skip)")
 
         payload = {
             "model": model,
@@ -977,9 +1028,21 @@ class LLMService:
             "options": {"temperature": temp, "num_predict": max_tok}
         }
 
+        connect_t = _OLLAMA_LOCAL_CONNECT_TIMEOUT if _is_loopback_url(base_url) else 2.5
         client = _get_ollama_client(base_url)
-        resp = await client.post(f"{base_url.rstrip('/')}/api/chat", json=payload, timeout=timeout)
+        try:
+            resp = await client.post(
+                f"{base_url}/api/chat",
+                json=payload,
+                timeout=httpx.Timeout(timeout, connect=connect_t)
+            )
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            if _is_loopback_url(base_url):
+                _OLLAMA_UNREACHABLE_UNTIL[base_url] = time.monotonic() + _OLLAMA_OFFLINE_TTL_SECONDS
+            raise
+
         if resp.status_code == 200:
+            _OLLAMA_UNREACHABLE_UNTIL.pop(base_url, None)
             data = resp.json()
             raw_content = data.get("message", {}).get("content", "")
             return clean_llm_response(raw_content), model
@@ -2141,11 +2204,13 @@ class LLMService:
         start = time.perf_counter()
         available_models = []
         try:
-            async with httpx.AsyncClient(timeout=6.0) as client:
+            norm_base = base_url.rstrip("/")
+            connect_t = 0.5 if _is_loopback_url(norm_base) else 2.5
+            async with httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=connect_t)) as client:
                 # -------------------------------------------------------------
                 # LEVEL 1 — REACHABILITY & MODEL CATALOG
                 # -------------------------------------------------------------
-                resp = await client.get(f"{base_url.rstrip('/')}/api/tags")
+                resp = await client.get(f"{norm_base}/api/tags")
                 latency = round((time.perf_counter() - start) * 1000, 1)
                 status_code = resp.status_code
                 print(f"[HEALTH] Ollama tags response: {status_code}")
@@ -2274,6 +2339,9 @@ class LLMService:
                         "available_models": available_models
                     }
         except (httpx.ConnectError, httpx.NetworkError):
+            norm_base = base_url.rstrip("/")
+            if _is_loopback_url(norm_base):
+                _OLLAMA_UNREACHABLE_UNTIL[norm_base] = time.monotonic() + _OLLAMA_OFFLINE_TTL_SECONDS
             print("[HEALTH] Ollama status: NETWORK_ERROR (offline)")
             return {
                 "provider": "ollama",
@@ -2290,6 +2358,9 @@ class LLMService:
                 "details": "Unavailable (Connection Refused)"
             }
         except httpx.TimeoutException:
+            norm_base = base_url.rstrip("/")
+            if _is_loopback_url(norm_base):
+                _OLLAMA_UNREACHABLE_UNTIL[norm_base] = time.monotonic() + _OLLAMA_OFFLINE_TTL_SECONDS
             print("[HEALTH] Ollama status: NETWORK_ERROR (timeout)")
             return {
                 "provider": "ollama",
@@ -2402,6 +2473,7 @@ class LLMService:
         """Tests connectivity for a specific provider with two-level authentication and generation probes."""
         db_conf = dict(get_db_settings())
         p = provider.lower().strip()
+        invalidate_provider_cooldowns(p)
         if api_key_override and api_key_override.strip():
             db_conf[f"{p}_api_key"] = api_key_override.strip().strip("'\"")
 

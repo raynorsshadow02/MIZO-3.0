@@ -439,3 +439,165 @@ def test_workflow7_security_traversal_ssrf_auth_and_size_cap(tmp_path):
                 headers={"X-Device-Key": dev_key},
             )
             assert r_big.status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_workflow8_mizo_stop_button_and_voice_snooze_sync():
+    from app.services.llm_service import LLMResult
+    from app.services.voice_service import is_stop_command, voice_manager, VoiceState
+
+    assert is_stop_command("Mizo stop") is True
+    assert is_stop_command("Hey Mizo please stop") is True
+    assert is_stop_command("Mezo stop") is True
+
+    with TestClient(app) as client:
+        # Wake first via manual_activate
+        r_wake0 = client.post("/api/v1/esp32/manual_activate", json={"action": "activate", "timeout_seconds": 30.0})
+        assert r_wake0.status_code == 200
+        ping_awake = client.get("/api/v1/esp32/ping").json()
+        assert ping_awake["is_snoozed"] is False
+        seq_before_stop = ping_awake["stop_seq"]
+        wake_before = ping_awake["wake_seq"]
+
+        # Dashboard "Mizo Stop" button endpoint bumps stop_seq and enters STANDBY/snooze
+        r_stop = client.post("/api/v1/esp32/stop")
+        assert r_stop.status_code == 200
+        stop_data = r_stop.json()
+        assert stop_data["command"] == "stop"
+        assert stop_data["is_snoozed"] is True
+        assert stop_data["voice_state"] == "STANDBY"
+        assert stop_data["stop_seq"] == seq_before_stop + 1
+
+        ping_snoozed = client.get("/api/v1/esp32/ping").json()
+        assert ping_snoozed["is_snoozed"] is True
+        assert ping_snoozed["stop_seq"] == stop_data["stop_seq"]
+
+        # Manual activate wakes from snooze and increments wake_seq
+        r_wake1 = client.post("/api/v1/esp32/manual_activate", json={"action": "activate", "timeout_seconds": 30.0})
+        assert r_wake1.status_code == 200
+        ping_rewoken = client.get("/api/v1/esp32/ping").json()
+        assert ping_rewoken["is_snoozed"] is False
+        assert ping_rewoken["wake_seq"] == wake_before + 1
+
+        # Voice "Mizo stop" during active audio returns control JSON (no WAV) and snoozes
+        wav_bytes = _make_wav_bytes(0.4)
+        with patch("app.services.stt_service.stt_service.transcribe_audio_with_metadata", new_callable=AsyncMock) as mock_stt:
+            mock_stt.return_value = {"text": "Mizo stop", "duration_seconds": 0.4, "language": "en"}
+            r_voice_stop = client.post(
+                "/api/v1/esp32/audio?format=audio",
+                files={"audio": ("inmp441.wav", io.BytesIO(wav_bytes), "audio/wav")},
+                data={"student_id": "1"},
+            )
+        assert r_voice_stop.status_code == 200
+        assert "application/json" in r_voice_stop.headers["content-type"]
+        vs_data = r_voice_stop.json()
+        assert vs_data["command"] == "stop"
+        assert vs_data["is_snoozed"] is True
+        assert vs_data["audio_url"] is None
+
+        # Mid-turn stop cancellation: if /stop fires while LLM is generating, no TTS/audio is returned and state stays snoozed
+        client.post("/api/v1/esp32/manual_activate", json={"action": "activate", "timeout_seconds": 30.0})
+        update_student(PROTOTYPE_STUDENT_ID, {"onboarding_completed": 1, "name": "Tester"})
+
+        async def _slow_llm_stopped_midturn(*args, **kwargs):
+            from app.api.esp32 import _trigger_esp32_stop
+            _trigger_esp32_stop("test_concurrent_stop_button")
+            return LLMResult(text="Should never play", provider="mock", model="mock", is_fallback=False, latency_ms=10.0)
+
+        with patch("app.services.stt_service.stt_service.transcribe_audio_with_metadata", new_callable=AsyncMock) as mock_stt, \
+             patch("app.services.llm_service.llm_service.generate_response", side_effect=_slow_llm_stopped_midturn), \
+             patch("app.services.tts_service.TTSService.synthesize_to_file", new_callable=AsyncMock) as mock_tts:
+            mock_stt.return_value = {"text": "How are robots used in modern healthcare today?", "duration_seconds": 0.4, "language": "en"}
+            mock_tts.return_value = ("/audio/mock.wav", "mock.wav")
+            r_aborted = client.post(
+                "/api/v1/esp32/audio?format=audio",
+                files={"audio": ("inmp441.wav", io.BytesIO(wav_bytes), "audio/wav")},
+                data={"student_id": "1"},
+            )
+        assert r_aborted.status_code == 200
+        assert "application/json" in r_aborted.headers["content-type"]
+        assert r_aborted.json()["command"] == "stop"
+        assert mock_tts.await_count == 0
+        assert voice_manager.state in (VoiceState.WAKE_LISTENING, VoiceState.STANDBY, VoiceState.SNOOZED)
+
+        # Dashboard Mic / Mizo button (trigger_capture=True) bumps listen_seq and reports hw_phase='listening'
+        listen_before = client.get("/api/v1/esp32/ping").json()["listen_seq"]
+        r_mic = client.post(
+            "/api/v1/esp32/manual_activate",
+            json={"action": "activate", "timeout_seconds": 30.0, "trigger_capture": True},
+        )
+        assert r_mic.status_code == 200
+        assert r_mic.json()["listen_seq"] == listen_before + 1
+        assert client.get("/api/v1/esp32/voice_state").json()["hw_phase"] == "listening"
+
+        # Hardware live phase updates via /ping?hw_phase=... propagate immediately to /voice_state
+        assert client.get("/api/v1/esp32/ping?hw_phase=thinking").json()["hw_phase"] == "thinking"
+        assert client.get("/api/v1/esp32/voice_state").json()["hw_phase"] == "thinking"
+        assert client.get("/api/v1/esp32/ping?hw_phase=speaking").json()["hw_phase"] == "speaking"
+        assert client.get("/api/v1/esp32/voice_state").json()["hw_phase"] == "speaking"
+
+        # Voice wake word "Hey Mizo" from STANDBY wakes assistant cleanly
+        client.post("/api/v1/esp32/stop")
+        assert client.get("/api/v1/esp32/voice_state").json()["hw_phase"] == "snoozed"
+        with patch("app.services.stt_service.stt_service.transcribe_audio_with_metadata", new_callable=AsyncMock) as mock_stt, \
+             patch("app.services.tts_service.TTSService.synthesize_to_file", new_callable=AsyncMock) as mock_tts:
+            tmp_wav = Path("data/audio_cache/test_wake_reply.wav")
+            tmp_wav.parent.mkdir(parents=True, exist_ok=True)
+            tmp_wav.write_bytes(wav_bytes)
+            mock_stt.return_value = {"text": "Hey Mizo", "duration_seconds": 0.4, "language": "en"}
+            mock_tts.return_value = ("/api/v1/esp32/audio/cache/test_wake_reply.wav", str(tmp_wav))
+            try:
+                r_wake_voice = client.post(
+                    "/api/v1/esp32/audio?format=audio",
+                    files={"audio": ("inmp441.wav", io.BytesIO(wav_bytes), "audio/wav")},
+                    data={"student_id": "1"},
+                )
+            finally:
+                if tmp_wav.exists():
+                    tmp_wav.unlink()
+        assert r_wake_voice.status_code == 200
+        assert r_wake_voice.headers.get("x-wake-detected") == "true"
+        assert "ACTIVE" in (r_wake_voice.headers.get("x-voice-state") or "")
+
+
+@pytest.mark.asyncio
+async def test_workflow9_phantom_thank_you_hallucination_rejected(tmp_path):
+    from app.services.stt_service import _sanitize_whisper_transcript
+
+    # Low-energy ambient hum or uncertain Whisper 'Thank you.' hallucination must be dropped
+    txt1, rej1 = _sanitize_whisper_transcript("Thank you.", avg_logprob=-0.30, no_speech_prob=0.10, wav_peak=300, wav_rms=80.0)
+    assert txt1 == "" and rej1 is True
+
+    txt2, rej2 = _sanitize_whisper_transcript("Thank you.", avg_logprob=-0.75, no_speech_prob=0.20, wav_peak=3000, wav_rms=900.0)
+    assert txt2 == "" and rej2 is True
+
+    txt3, rej3 = _sanitize_whisper_transcript("Thank you for watching.", avg_logprob=-0.10, no_speech_prob=0.05, wav_peak=5000, wav_rms=1500.0)
+    assert txt3 == "" and rej3 is True
+
+    # Genuine clearly spoken 'Thank you!' passes cleanly
+    txt_real, rej_real = _sanitize_whisper_transcript("Thank you!", avg_logprob=-0.18, no_speech_prob=0.05, wav_peak=4500, wav_rms=1100.0)
+    assert txt_real == "Thank you!" and rej_real is False
+
+    # Rejected silence hallucination on /api/v1/esp32/audio?format=audio returns silent JSON (no speaker output)
+    silent_wav = _make_wav_bytes(0.4)
+    with TestClient(app) as client:
+        client.post("/api/v1/esp32/manual_activate", json={"action": "activate", "timeout_seconds": 30.0})
+        with patch("app.services.stt_service.stt_service.transcribe_audio_with_metadata", new_callable=AsyncMock) as mock_stt, \
+             patch("app.services.tts_service.TTSService.synthesize_to_file", new_callable=AsyncMock) as mock_tts:
+            mock_stt.return_value = {
+                "text": "",
+                "duration_seconds": 0.4,
+                "language": "en",
+                "hallucination_rejected": True,
+            }
+            res = client.post(
+                "/api/v1/esp32/audio?format=audio",
+                files={"audio": ("inmp441.wav", io.BytesIO(silent_wav), "audio/wav")},
+                data={"student_id": "1"},
+            )
+    assert res.status_code == 200
+    assert "application/json" in res.headers["content-type"]
+    payload = res.json()
+    assert payload.get("ignored") is True
+    assert payload.get("audio_url") is None
+    assert mock_tts.await_count == 0
